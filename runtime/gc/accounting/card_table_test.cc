@@ -186,6 +186,36 @@ TEST_F(CardTableTest, ScanCardAgesInOrder) {
       EXPECT_EQ(expected, modified);
     }
   }
+
+  // The current word is a snapshot, but a callback can dirty a later word.
+  constexpr size_t kWord = sizeof(uintptr_t);
+  size_t first = 0;
+  while (!IsAligned<kWord>(card_table_->CardFromAddr(address(first)))) {
+    ++first;
+  }
+  uint8_t* cards = card_table_->CardFromAddr(address(first));
+  for (size_t i = 0; i < 4 * kWord; ++i) {
+    cards[i] = CardTable::kCardClean;
+  }
+  cards[kWord] = CardTable::kCardDirty;
+  std::vector<size_t> seen;
+  auto modify = [&](uint8_t* card, uint8_t) {
+    seen.push_back(card - cards);
+    if (card == cards + kWord) {
+      cards[kWord + 1] = CardTable::kCardDirty;
+      cards[3 * kWord] = CardTable::kCardDirty;
+    }
+  };
+  auto scan = [&]() NO_THREAD_SAFETY_ANALYSIS {
+    return card_table_->Scan<false>(&bitmap,
+                                   address(first),
+                                   address(first + 4 * kWord),
+                                   [](mirror::Object*) {},
+                                   modify,
+                                   CardTable::kCardDirty);
+  };
+  EXPECT_EQ(2u, scan());
+  EXPECT_EQ((std::vector<size_t>{kWord, 3 * kWord}), seen);
 }
 
 }  // namespace accounting

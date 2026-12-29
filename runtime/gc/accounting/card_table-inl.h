@@ -89,12 +89,15 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
     uintptr_t* word_end = reinterpret_cast<uintptr_t*>(aligned_end);
     for (uintptr_t* word_cur = reinterpret_cast<uintptr_t*>(card_cur); word_cur < word_end;
         ++word_cur) {
-      while (LIKELY(*word_cur == 0)) {
+      // Retain the word that ends the clean run for the age checks below.
+      uintptr_t start_word = *word_cur;
+      while (LIKELY(start_word == 0)) {
         ++word_cur;
         if (UNLIKELY(word_cur >= word_end)) {
           goto exit_for;
         }
-        if (*word_cur != 0) {
+        start_word = *word_cur;
+        if (start_word != 0) {
           break;
         }
         ++word_cur;
@@ -110,12 +113,12 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
         if (UNLIKELY(word_cur >= word_end)) {
           goto exit_for;
         }
+        start_word = *word_cur;
       }
 
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
       // Compare unsigned ages in the same word snapshot as the scalar scan.
       // Keep one bit per qualifying card and visit them in address order.
-      const uintptr_t start_word = *word_cur;
       using Cards = uint8_t __attribute__((vector_size(sizeof(uintptr_t))));
       Cards values;
       __builtin_memcpy(&values, &start_word, sizeof(values));
@@ -138,7 +141,6 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
       }
 #else
       // Find the first dirty card.
-      uintptr_t start_word = *word_cur;
       uintptr_t start =
           reinterpret_cast<uintptr_t>(AddrFromCard(reinterpret_cast<uint8_t*>(word_cur)));
       // TODO: Investigate if processing continuous runs of dirty cards with
