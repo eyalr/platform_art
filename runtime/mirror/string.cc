@@ -41,20 +41,6 @@
 namespace art HIDDEN {
 namespace mirror {
 
-int32_t String::FastIndexOf(int32_t ch, int32_t start) {
-  int32_t count = GetLength();
-  if (start >= count) {
-    return -1;
-  } else if (start < 0) {
-    start = 0;
-  }
-  if (IsCompressed()) {
-    return FastIndexOf<uint8_t>(GetValueCompressed(), ch, start);
-  } else {
-    return FastIndexOf<uint16_t>(GetValue(), ch, start);
-  }
-}
-
 namespace {
 
 #if defined(__AARCH64EL__) || defined(__SSE2__)
@@ -124,6 +110,15 @@ auto CharacterMatchMask(Vector block, Vector needle) {
 }
 
 template <typename T, typename Mask>
+int32_t FirstMatchingLane(Mask mask) {
+#if defined(__AARCH64EL__)
+  return __builtin_ctzll(mask) / (4 * sizeof(T));
+#else
+  return __builtin_ctz(mask) / sizeof(T);
+#endif
+}
+
+template <typename T, typename Mask>
 int32_t LastMatchingLane(Mask mask) {
 #if defined(__AARCH64EL__)
   constexpr int kMaskBitsPerLane = 4 * sizeof(T);
@@ -134,6 +129,45 @@ int32_t LastMatchingLane(Mask mask) {
 #endif
 }
 #endif
+
+template <typename T>
+ALWAYS_INLINE int32_t FindFirstIndex(const T* chars, intptr_t start, intptr_t count, int32_t ch) {
+  if (chars[start] == ch) {
+    return start;
+  }
+  if (start + 1 == count) {
+    return -1;
+  }
+  if (chars[start + 1] == ch) {
+    return start + 1;
+  }
+#if defined(__AARCH64EL__) || defined(__SSE2__)
+  // Include both probes in the vector span to cover exact block lengths.
+  constexpr intptr_t kLanes = 16 / sizeof(T);
+  if (count - start >= kLanes) {
+    if (static_cast<T>(ch) != ch) {
+      return -1;
+    }
+    const auto needle = SplatCharacter(static_cast<T>(ch));
+    const intptr_t final = count - kLanes;
+    for (; start < final; start += kLanes) {
+      const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
+      if (mask != 0) {
+        return start + FirstMatchingLane<T>(mask);
+      }
+    }
+    // Overlap the preceding block to keep the final load inside the string.
+    const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + final), needle);
+    return mask != 0 ? final + FirstMatchingLane<T>(mask) : -1;
+  }
+#endif
+  for (start += 2; start < count; ++start) {
+    if (chars[start] == ch) {
+      return start;
+    }
+  }
+  return -1;
+}
 
 template <typename T>
 ALWAYS_INLINE int32_t FindLastIndex(const T* chars, intptr_t count, int32_t ch) {
@@ -206,6 +240,21 @@ ALWAYS_INLINE int32_t FindLastIndex(const T* chars, intptr_t count, int32_t ch) 
 }
 
 }  // namespace
+
+int32_t String::FastIndexOf(int32_t ch, int32_t start) {
+  const int32_t count = GetLength();
+  if (start < 0) {
+    start = 0;
+  }
+  if (start >= count) {
+    return -1;
+  }
+  if (IsCompressed()) {
+    return FindFirstIndex(GetValueCompressed(), start, count, ch);
+  } else {
+    return FindFirstIndex(GetValue(), start, count, ch);
+  }
+}
 
 int32_t String::LastIndexOf(int32_t ch) {
   int32_t count = GetLength();

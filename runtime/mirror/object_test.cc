@@ -522,6 +522,31 @@ TEST_F(ObjectTest, StringCompareTo) {
   EXPECT_GT(0, string_5->CompareTo(string.Get()));
 }
 
+TEST_F(ObjectTest, StringFastIndexOfBoundaries) {
+  ScopedObjectAccess soa(Thread::Current());
+  uint16_t data[65];
+  for (uint16_t fill : {0x61, 0x4e00}) {
+    for (int32_t length = 0; length <= 65; ++length) {
+      for (int32_t hit = -1; hit < length; ++hit) {
+        for (int32_t i = 0; i < length; ++i) {
+          data[i] = (i == hit || (hit >= 0 && i == hit + 3)) ? '/' : fill;
+        }
+        StackHandleScope<1> hs(soa.Self());
+        Handle<String> text(hs.NewHandle(String::AllocFromUtf16(soa.Self(), length, data)));
+        ASSERT_NE(text.Get(), nullptr);
+        EXPECT_EQ(hit, text->FastIndexOf('/', -1));
+        EXPECT_EQ(-1, text->FastIndexOf('/', length));
+        EXPECT_EQ(-1, text->FastIndexOf(0x1002f, 0));
+        EXPECT_EQ(-1, text->FastIndexOf(-1, 0));
+        if (hit >= 0) {
+          EXPECT_EQ(hit, text->FastIndexOf('/', hit));
+          EXPECT_EQ(hit + 3 < length ? hit + 3 : -1, text->FastIndexOf('/', hit + 1));
+        }
+      }
+    }
+  }
+}
+
 TEST_F(ObjectTest, StringLastIndexOf) {
   ScopedObjectAccess soa(Thread::Current());
   // Cover the short prefix both alone and before one or two full SIMD blocks.
