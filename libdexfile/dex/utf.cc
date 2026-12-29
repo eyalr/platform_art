@@ -16,6 +16,10 @@
 
 #include "utf.h"
 
+#if defined(__AARCH64EL__)
+#include <arm_neon.h>
+#endif
+
 #include <android-base/logging.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
@@ -94,7 +98,7 @@ void ConvertModifiedUtf8ToUtf16(uint16_t* utf16_data_out, const char* utf8_data_
 
 void ConvertModifiedUtf8ToUtf16(uint16_t* utf16_data_out, size_t out_chars,
                                 const char* utf8_data_in, size_t in_bytes) {
-  const char *in_start = utf8_data_in;
+  const char* in_start = utf8_data_in;
   const char *in_end = utf8_data_in + in_bytes;
   uint16_t *out_p = utf16_data_out;
 
@@ -108,7 +112,44 @@ void ConvertModifiedUtf8ToUtf16(uint16_t* utf16_data_out, size_t out_chars,
     return;
   }
 
-  // String contains non-ASCII characters.
+#if defined(__AARCH64EL__)
+  // A run of two-byte characters (including the modified encoding of U+0000)
+  // can be widened eight at a time. Check all lead bytes before consuming it.
+  if (in_bytes >= 16 && in_bytes == 2 * out_chars) {
+    while (in_end - in_start >= 16) {
+      const uint8x8x2_t bytes = vld2_u8(reinterpret_cast<const uint8_t*>(in_start));
+      const uint8x8_t lead = bytes.val[0];
+      if (vminv_u8(vceq_u8(vshr_n_u8(lead, 5), vdup_n_u8(6))) != 0xffu) {
+        break;
+      }
+      const uint16x8_t high = vshll_n_u8(vand_u8(lead, vdup_n_u8(0x1f)), 6);
+      const uint16x8_t low = vmovl_u8(vand_u8(bytes.val[1], vdup_n_u8(0x3f)));
+      vst1q_u16(out_p, vorrq_u16(high, low));
+      in_start += 16;
+      out_p += 8;
+    }
+  } else if (in_bytes >= 24 && in_bytes == 3 * out_chars) {
+    while (in_end - in_start >= 24) {
+      const uint8x8x3_t bytes = vld3_u8(reinterpret_cast<const uint8_t*>(in_start));
+      const uint8x8_t lead = bytes.val[0];
+      if (vminv_u8(vceq_u8(vshr_n_u8(lead, 4), vdup_n_u8(0xe))) != 0xffu) {
+        break;
+      }
+      const uint16x8_t high = vshlq_n_u16(vmovl_u8(lead), 12);
+      const uint16x8_t middle = vshll_n_u8(vand_u8(bytes.val[1], vdup_n_u8(0x3f)), 6);
+      const uint16x8_t low = vmovl_u8(vand_u8(bytes.val[2], vdup_n_u8(0x3f)));
+      vst1q_u16(out_p, vorrq_u16(vorrq_u16(high, middle), low));
+      in_start += 24;
+      out_p += 8;
+    }
+  }
+#endif
+
+  // Keep the scalar decoder in the fallback loop even after adding the
+  // vector paths above. This avoids a call for every remaining character.
+#if defined(__AARCH64EL__) && defined(__clang__)
+  [[clang::always_inline]]
+#endif
   for (const char *p = in_start; p < in_end;) {
     const uint32_t ch = GetUtf16FromUtf8(&p);
     const uint16_t leading = GetLeadingUtf16Char(ch);
@@ -132,9 +173,55 @@ void ConvertUtf16ToModifiedUtf8(char* utf8_out, size_t byte_count,
     return;
   }
 
+#if defined(__AARCH64EL__)
+  // A two-byte character is either U+0000 or in the range U+0080..U+07FF.
+  if (char_count >= 8 && byte_count == 2 * char_count && utf16_in[0] < 0x800u) {
+    while (char_count >= 8) {
+      const uint16x8_t chars = vld1q_u16(utf16_in);
+      const uint16x8_t nonzero = vcgtq_u16(chars, vdupq_n_u16(0));
+      const uint16x8_t adjusted = vsubq_u16(chars, vandq_u16(nonzero, vdupq_n_u16(0x80)));
+      if (vmaxvq_u16(adjusted) >= 0x780u) {
+        break;
+      }
+      const uint8x8x2_t bytes = {{
+          vorr_u8(vshrn_n_u16(chars, 6), vdup_n_u8(0xc0)),
+          vorr_u8(vand_u8(vmovn_u16(chars), vdup_n_u8(0x3f)), vdup_n_u8(0x80)),
+      }};
+      vst2_u8(reinterpret_cast<uint8_t*>(utf8_out), bytes);
+      utf16_in += 8;
+      char_count -= 8;
+      utf8_out += 16;
+    }
+  } else if (char_count >= 8 && byte_count == 3 * char_count) {
+    while (char_count >= 8) {
+      const uint16x8_t chars = vld1q_u16(utf16_in);
+      // Leave leading surrogates to the scalar path, which may pair them with
+      // a trailing surrogate in the next block.
+      const uint16x8_t leads = vceqq_u16(vshrq_n_u16(chars, 10), vdupq_n_u16(0x36));
+      if (vminvq_u16(chars) < 0x800u || vmaxvq_u16(leads) != 0) {
+        break;
+      }
+      const uint8x8_t low_mask = vdup_n_u8(0x3f);
+      const uint8x8_t continuation = vdup_n_u8(0x80);
+      const uint8x8x3_t bytes = {{
+          vorr_u8(vmovn_u16(vshrq_n_u16(chars, 12)), vdup_n_u8(0xe0)),
+          vorr_u8(vand_u8(vshrn_n_u16(chars, 6), low_mask), continuation),
+          vorr_u8(vand_u8(vmovn_u16(chars), low_mask), continuation),
+      }};
+      vst3_u8(reinterpret_cast<uint8_t*>(utf8_out), bytes);
+      utf16_in += 8;
+      char_count -= 8;
+      utf8_out += 24;
+    }
+  }
+#endif
+
   // String contains non-ASCII characters.
   // FIXME: We should not emit 4-byte sequences. Bug: 192935764
   auto append = [&](char c) { *utf8_out++ = c; };
+#if defined(__AARCH64EL__) && defined(__clang__)
+  [[clang::always_inline]]
+#endif
   ConvertUtf16ToUtf8</*kUseShortZero=*/ false,
                      /*kUse4ByteSequence=*/ true,
                      /*kReplaceBadSurrogates=*/ false>(utf16_in, char_count, append);

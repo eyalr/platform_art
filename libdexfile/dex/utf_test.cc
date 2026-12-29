@@ -306,6 +306,49 @@ static void ConvertUtf16ToModifiedUtf8_reference(char* utf8_out, const uint16_t*
   }
 }
 
+TEST_F(UtfTest, ConvertFixedWidthRuns) {
+  for (size_t length : { 7u, 8u, 9u, 15u, 16u, 17u }) {
+    for (bool three_bytes : {false, true}) {
+      std::vector<uint16_t> input(length);
+      for (size_t i = 0; i < length; ++i) {
+        input[i] = three_bytes ? (i % 2 == 0 ? 0x800u : 0xffffu)
+                               : (i % 2 == 0 ? 0u : 0x7ffu);
+      }
+      const size_t count = CountModifiedUtf8BytesInUtf16(input.data(), length);
+      std::vector<char> expected(count);
+      ConvertUtf16ToModifiedUtf8_reference(expected.data(), input.data(), length);
+      std::vector<char> actual(count);
+      ConvertUtf16ToModifiedUtf8(actual.data(), count, input.data(), length);
+      EXPECT_EQ(expected, actual);
+
+      std::vector<uint16_t> decoded(length);
+      ConvertModifiedUtf8ToUtf16(decoded.data(), length, expected.data(), count);
+      EXPECT_EQ(input, decoded);
+    }
+  }
+}
+
+TEST_F(UtfTest, ConvertFixedWidthDispatchWithMixedInput) {
+  // The byte count fits the two-byte dispatch, but the second block includes
+  // one-, three-, and four-byte characters.
+  std::vector<uint16_t> input(16u, 0x7ffu);
+  input[8] = 'a';
+  input[9] = 0x800u;
+  input[10] = 0xdbffu;
+  input[11] = 0xdfffu;
+  const size_t count = CountModifiedUtf8BytesInUtf16(input.data(), input.size());
+  ASSERT_EQ(2u * input.size(), count);
+  std::vector<char> expected(count);
+  ConvertUtf16ToModifiedUtf8_reference(expected.data(), input.data(), input.size());
+  std::vector<char> actual(count);
+  ConvertUtf16ToModifiedUtf8(actual.data(), count, input.data(), input.size());
+  EXPECT_EQ(expected, actual);
+
+  std::vector<uint16_t> decoded(input.size());
+  ConvertModifiedUtf8ToUtf16(decoded.data(), decoded.size(), expected.data(), count);
+  EXPECT_EQ(input, decoded);
+}
+
 // Exhaustive test of converting a single code point to UTF-16, then UTF-8, and back again.
 
 static void codePointToSurrogatePair(uint32_t code_point, uint16_t &first, uint16_t &second) {
