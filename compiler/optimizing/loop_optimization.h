@@ -259,9 +259,11 @@ class HLoopOptimization : public HOptimization {
   void SimplifyInduction(LoopNode* node);
   void SimplifyBlocks(LoopNode* node);
 
+  // Vectorizes a top-level byte[] or char[] search that returns the first matching index.
+  bool TryVectorizeArraySearch(LoopNode* node);
+
   // Performs optimizations specific to inner loop with finite header logic (empty loop removal,
   // unrolling, vectorization). Returns true if anything changed.
-  bool TryVectorizeArraySearch(LoopNode* node);
   bool TryOptimizeInnerLoopFinite(LoopNode* node);
 
   // Performs optimizations specific to inner loop. Returns true if anything changed.

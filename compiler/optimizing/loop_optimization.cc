@@ -993,7 +993,7 @@ bool HLoopOptimization::TryVectorizeArraySearch([[maybe_unused]] LoopNode* node)
   HBasicBlock* header = loop->GetHeader();
   if (loop->GetBlocks().NumSetBits() != 3u || loop->NumberOfBackEdges() != 1u ||
       !loop->HasSuspendCheck() || header->GetPredecessors().size() != 2u ||
-      header->GetPredecessors()[0] != loop->GetPreHeader() ||
+      header->GetPredecessors()[1] != loop->GetBackEdges()[0] ||
       !header->GetLastInstruction()->IsIf()) {
     return false;
   }
@@ -1005,7 +1005,7 @@ bool HLoopOptimization::TryVectorizeArraySearch([[maybe_unused]] LoopNode* node)
   }
   HIf* limit_if = header->GetLastInstruction()->AsIf();
   HInstruction* limit = limit_if->InputAt(0);
-  if (!limit->HasOnlyOneNonEnvironmentUse()) {
+  if (limit->GetBlock() != header || !limit->HasOnlyOneNonEnvironmentUse()) {
     return false;
   }
   if (!limit->IsLessThan() && !limit->IsGreaterThanOrEqual() &&
@@ -1114,8 +1114,9 @@ bool HLoopOptimization::TryVectorizeArraySearch([[maybe_unused]] LoopNode* node)
     }
   }
 
-  // Keep the original CFG, null check, and backedge suspend check. The packed
-  // match mask selects a hit, or the miss value advances to the next chunk.
+  // Keep the original CFG, null check, and backedge suspend check. A hit's
+  // nonnegative index is returned directly. On a miss, negating the complement
+  // of the last index examined produces the next index without overflow.
   HInstruction* chunk = new (global_allocator_) HArm64ArraySearchChunk(load, length, needle);
   body->InsertInstructionBefore(chunk, load);
   HIntConstant* zero = graph_->GetIntConstant(0);

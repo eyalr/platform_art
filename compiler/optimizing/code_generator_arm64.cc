@@ -2840,24 +2840,45 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
   const VRegister values = DRegisterFrom(instruction->GetLocations()->GetTemp(0));
   const VRegister needles = DRegisterFrom(instruction->GetLocations()->GetTemp(1));
   UseScratchRegisterScope temps(GetVIXLAssembler());
-  Register scratch = temps.AcquireX();
-  Label scalar, miss, done;
+  const Register scratch = temps.AcquireX();
+  const Register remaining = temps.AcquireW();
+  Label dispatch, vector, first_hit, second_hit, chunk_miss, tail, tail_loop, tail_hit,
+      search_miss, done;
 
-  // Test the actual remaining length before issuing a full-width load.
-  __ Sub(scratch.W(), length, index);
-  __ Cmp(scratch.W(), lanes);
-  __ B(lt, &scalar);
-
-  // Java promotes array elements to int for the comparison. Reject values
-  // that only match after narrowing the search key to the lane width.
+  // Probe the first two elements before vector setup. The loop header proves
+  // that element zero exists on the first iteration.
+  constexpr int32_t kProbed = 2;
+  const uint32_t element_size = 1u << shift;
+  __ Cbnz(index, &dispatch);
   if (is_byte) {
-    __ Sxtb(scratch.W(), needle);
+    __ Ldrsb(scratch.W(), MemOperand(obj, offset));
   } else {
-    __ Uxth(scratch.W(), needle);
+    __ Ldrh(scratch.W(), MemOperand(obj, offset));
   }
   __ Cmp(scratch.W(), needle);
-  __ B(ne, &miss);
+  __ B(eq, &first_hit);
+  __ Cmp(length, 1);
+  __ B(eq, &search_miss);
+  if (is_byte) {
+    __ Ldrsb(scratch.W(), MemOperand(obj, offset + element_size));
+  } else {
+    __ Ldrh(scratch.W(), MemOperand(obj, offset + element_size));
+  }
+  __ Cmp(scratch.W(), needle);
+  __ B(eq, &second_hit);
+  __ Cmp(length, lanes);
+  __ B(ge, &vector);
+  __ Subs(remaining, length, kProbed);
+  __ B(eq, &search_miss);
+  __ Add(scratch, obj, offset + kProbed * element_size);
+  __ B(&tail_loop);
 
+  __ Bind(&dispatch);
+  __ Sub(scratch.W(), length, index);
+  __ Cmp(scratch.W(), lanes);
+  __ B(lt, &tail);
+
+  __ Bind(&vector);
   __ Add(scratch, obj, Operand(index, UXTW, shift));
   __ Ldr(values.Q(), MemOperand(scratch, offset));
   if (is_byte) {
@@ -2867,30 +2888,63 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
     __ Dup(needles.V8H(), needle);
     __ Cmeq(values.V8H(), values.V8H(), needles.V8H());
   }
-  // Narrow each pair of byte masks into a byte. The first set bit then
-  // identifies the first matching lane (four bits per byte / eight per char).
+  // The first set bit identifies the first matching lane (four bits
+  // per byte or eight bits per char).
   __ Shrn(values.V8B(), values.V8H(), 4);
   __ Fmov(scratch, values.D());
-  __ Cbz(scratch, &miss);
+  __ Cbz(scratch, &chunk_miss);
+
+  // A narrowed needle can only create a false positive. Validate its
+  // Java int value when there is a candidate and finish on a range failure.
+  if (is_byte) {
+    __ Sxtb(remaining, needle);
+  } else {
+    __ Uxth(remaining, needle);
+  }
+  __ Cmp(remaining, needle);
+  __ B(ne, &search_miss);
   __ Rbit(scratch, scratch);
   __ Clz(scratch, scratch);
   __ Add(out, index, Operand(scratch.W(), LSR, 2 + shift));
   __ B(&done);
 
-  __ Bind(&miss);
+  __ Bind(&chunk_miss);
   __ Add(scratch.W(), index, lanes - 1);
   __ Mvn(out, scratch.W());
   __ B(&done);
 
-  __ Bind(&scalar);
-  __ Add(scratch, obj, Operand(index, UXTW, shift));
+  __ Bind(&tail);
+  // Consume the last partial chunk in a bounded scalar loop.
+  __ Mov(remaining, scratch.W());
+  __ Add(scratch, obj, offset);
+  __ Add(scratch, scratch, Operand(index, UXTW, shift));
+  __ Bind(&tail_loop);
+  // The location summary keeps out distinct from the inputs, so it can hold
+  // the element until the last load or a match.
   if (is_byte) {
-    __ Ldrsb(scratch.W(), MemOperand(scratch, offset));
+    __ Ldrsb(out, MemOperand(scratch, element_size, PostIndex));
   } else {
-    __ Ldrh(scratch.W(), MemOperand(scratch, offset));
+    __ Ldrh(out, MemOperand(scratch, element_size, PostIndex));
   }
-  __ Cmp(scratch.W(), needle);
-  __ Csinv(out, index, index, eq);
+  __ Cmp(out, needle);
+  __ B(eq, &tail_hit);
+  __ Subs(remaining, remaining, 1);
+  __ B(ne, &tail_loop);
+
+  __ Bind(&search_miss);
+  __ Neg(out, length);
+  __ B(&done);
+
+  __ Bind(&tail_hit);
+  __ Sub(out, length, remaining);
+  __ B(&done);
+
+  __ Bind(&first_hit);
+  __ Mov(out, wzr);
+  __ B(&done);
+
+  __ Bind(&second_hit);
+  __ Mov(out, 1);
   __ Bind(&done);
 }
 

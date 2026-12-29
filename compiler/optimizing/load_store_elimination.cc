@@ -1015,6 +1015,29 @@ class LSEVisitor final : private HGraphDelegateVisitor {
     VisitGetLocation(instruction, heap_location_collector_.GetArrayHeapLocation(instruction));
   }
 
+#ifdef ART_ENABLE_CODEGEN_arm64
+  void VisitArm64ArraySearchChunk(HArm64ArraySearchChunk* instruction) override {
+    HInstruction* array =
+        heap_location_collector_.HuntForOriginalReference(instruction->InputAt(0));
+    ReferenceInfo* ref_info = heap_location_collector_.FindReferenceInfoOf(array);
+    DCHECK(ref_info != nullptr);
+    ScopedArenaVector<ValueRecord>& heap_values =
+        heap_values_for_[instruction->GetBlock()->GetBlockId()];
+
+    // A search observes a runtime-dependent number of array elements and produces an
+    // index. Keep stores to potentially aliased array locations without substituting
+    // any of the stored values for the search result.
+    for (size_t i = 0; i != heap_values.size(); ++i) {
+      HeapLocation* location = heap_location_collector_.GetHeapLocation(i);
+      if (location->IsArray() &&
+          HeapLocationCollector::CanReferencesAlias(ref_info, location->GetReferenceInfo())) {
+        KeepStores(heap_values[i].stored_by);
+        heap_values[i].stored_by = Value::Unknown();
+      }
+    }
+  }
+#endif
+
   void VisitArraySet(HArraySet* instruction) override {
     size_t idx = heap_location_collector_.GetArrayHeapLocation(instruction);
     VisitSetLocation(instruction, idx, instruction->GetValue());

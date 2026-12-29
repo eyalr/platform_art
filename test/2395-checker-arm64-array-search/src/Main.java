@@ -62,6 +62,33 @@ public class Main {
     return -1;
   }
 
+  /// CHECK-START-ARM64: int Main.$noinline$findAfterLocalStore(int, int, int) loop_optimization (after)
+  /// CHECK: Arm64ArraySearchChunk
+  /// CHECK-START-ARM64: int Main.$noinline$findAfterLocalStore(int, int, int) load_store_elimination (after)
+  /// CHECK: ArraySet
+  /// CHECK: Arm64ArraySearchChunk
+  static int $noinline$findAfterLocalStore(int length, int hit, int needle) {
+    byte[] a = new byte[length];
+    a[hit] = (byte) needle;
+    for (int i = 0; i < a.length; ++i) {
+      if (a[i] == needle) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// CHECK-START-ARM64: int Main.$noinline$findWithShortLimit(char[], int) loop_optimization (after)
+  /// CHECK-NOT: Arm64ArraySearchChunk
+  static int $noinline$findWithShortLimit(char[] a, int needle) {
+    for (int i = 0; i < a.length - 1; ++i) {
+      if (a[i] == needle) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   private static void expect(int expected, int actual) {
     if (expected != actual) {
       throw new AssertionError("expected " + expected + ", got " + actual);
@@ -85,6 +112,25 @@ public class Main {
       }
     }
 
+    for (int length : new int[] {1, 7, 8, 9, 15, 16, 17, 31, 32, 33}) {
+      byte[] bytes = new byte[length];
+      char[] chars = new char[length];
+      bytes[0] = Byte.MIN_VALUE;
+      bytes[length - 1] = Byte.MIN_VALUE;
+      chars[0] = Character.MAX_VALUE;
+      chars[length - 1] = Character.MAX_VALUE;
+      expect(0, $noinline$findByte(bytes, Byte.MIN_VALUE));
+      expect(0, $noinline$findChar(chars, Character.MAX_VALUE));
+      expect(-1, $noinline$findByte(bytes, Byte.MIN_VALUE + 256));
+      expect(-1, $noinline$findChar(chars, -1));
+      if (length > 1) {
+        bytes[0] = Byte.MAX_VALUE;
+        chars[0] = 0;
+        expect(length - 1, $noinline$findByte(bytes, Byte.MIN_VALUE));
+        expect(length - 1, $noinline$findChar(chars, Character.MAX_VALUE));
+      }
+    }
+
     try {
       $noinline$findByte(null, 1);
       throw new AssertionError("missing byte[] null check");
@@ -100,6 +146,17 @@ public class Main {
       throw new AssertionError("missing negative start bounds check");
     } catch (ArrayIndexOutOfBoundsException expected) {
     }
+
+    expect(15, $noinline$findAfterLocalStore(34, 15, -101));
+    expect(16, $noinline$findAfterLocalStore(34, 16, -101));
+    expect(33, $noinline$findAfterLocalStore(34, 33, -101));
+    expect(-1, $noinline$findAfterLocalStore(34, 16, 155));
+
+    char[] excludedLast = new char[17];
+    excludedLast[16] = 'a';
+    expect(-1, $noinline$findWithShortLimit(excludedLast, 'a'));
+    excludedLast[15] = 'a';
+    expect(15, $noinline$findWithShortLimit(excludedLast, 'a'));
 
     effects = 0;
     expect(2, $noinline$findWithEffects(new byte[] {0, 0, 1, 1}, 1));
