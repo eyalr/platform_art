@@ -73,53 +73,29 @@ TYPED_TEST(SpaceBitmapTest, Init) {
   EXPECT_TRUE(space_bitmap.IsValid());
 }
 
-template <typename SpaceBitmap>
-class BitmapVerify {
- public:
-  BitmapVerify(SpaceBitmap* bitmap, const mirror::Object* begin,
-               const mirror::Object* end)
-    : bitmap_(bitmap),
-      begin_(begin),
-      end_(end) {}
-
-  void operator()(const mirror::Object* obj) {
-    EXPECT_TRUE(obj >= begin_);
-    EXPECT_TRUE(obj <= end_);
-    EXPECT_EQ(bitmap_->Test(obj), ((reinterpret_cast<uintptr_t>(obj) & 0xF) != 0));
-  }
-
-  SpaceBitmap* const bitmap_;
-  const mirror::Object* begin_;
-  const mirror::Object* end_;
-};
-
 TYPED_TEST(SpaceBitmapTest, ScanRange) {
   uint8_t* heap_begin = reinterpret_cast<uint8_t*>(0x10000000);
-  size_t heap_capacity = 16 * MB;
-  const size_t gObjectAlignment = TypeParam::GetObjectAlignment();
+  const size_t alignment = TypeParam::GetObjectAlignment();
+  auto bitmap = TypeParam::SpaceBitmap::Create("test bitmap", heap_begin, 16 * MB);
+  ASSERT_TRUE(bitmap.IsValid());
+  auto address = [&](size_t i) { return reinterpret_cast<uintptr_t>(heap_begin + i * alignment); };
 
-  auto space_bitmap(TypeParam::SpaceBitmap::Create("test bitmap", heap_begin, heap_capacity));
-  EXPECT_TRUE(space_bitmap.IsValid());
-
-  // Set all the odd bits in the first BitsPerIntPtrT * 3 to one.
-  for (size_t j = 0; j < kBitsPerIntPtrT * 3; ++j) {
-    const mirror::Object* obj =
-        reinterpret_cast<mirror::Object*>(heap_begin + j * gObjectAlignment);
-    if (reinterpret_cast<uintptr_t>(obj) & 0xF) {
-      space_bitmap.Set(obj);
-    }
+  // Mark odd slots even when the tested objects are page-aligned.
+  for (size_t i = 1; i < 3 * kBitsPerIntPtrT; i += 2) {
+    bitmap.Set(reinterpret_cast<mirror::Object*>(address(i)));
   }
-  // Try every possible starting bit in the first word. Then for each starting bit, try each
-  // possible length up to a maximum of `kBitsPerIntPtrT * 2 - 1` bits.
-  // This handles all the cases, having runs which start and end on the same word, and different
-  // words.
-  for (size_t i = 0; i < static_cast<size_t>(kBitsPerIntPtrT); ++i) {
-    mirror::Object* start =
-        reinterpret_cast<mirror::Object*>(heap_begin + i * gObjectAlignment);
-    for (size_t j = 0; j < static_cast<size_t>(kBitsPerIntPtrT * 2); ++j) {
-      mirror::Object* end =
-          reinterpret_cast<mirror::Object*>(heap_begin + (i + j) * gObjectAlignment);
-      BitmapVerify(&space_bitmap, start, end);
+
+  // Cover every start in the first word and lengths spanning up to two words.
+  for (size_t start = 0; start < kBitsPerIntPtrT; ++start) {
+    for (size_t length = 0; length <= 2 * kBitsPerIntPtrT; ++length) {
+      const size_t end = start + length;
+      size_t next = start | 1u;
+      bitmap.VisitMarkedRange(address(start), address(end), [&](mirror::Object* obj) {
+        EXPECT_LT(next, end);
+        EXPECT_EQ(address(next), reinterpret_cast<uintptr_t>(obj));
+        next += 2;
+      });
+      EXPECT_GE(next, end);
     }
   }
 }
