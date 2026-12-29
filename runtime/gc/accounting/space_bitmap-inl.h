@@ -135,76 +135,37 @@ inline void SpaceBitmap<kAlignment>::VisitMarkedRange(uintptr_t visit_begin,
   //      #---- Bit of visit_begin
   //
 
-  // Left edge.
-  uintptr_t left_edge = bitmap_begin_[index_start];
-  // Mark of lower bits that are not in range.
-  left_edge &= ~((static_cast<uintptr_t>(1) << bit_start) - 1);
+  // Keep the first load's ordering and mask off marks before the range.
+  uintptr_t word = bitmap_begin_[index_start];
+  word &= ~((static_cast<uintptr_t>(1) << bit_start) - 1);
 
-  // Right edge. Either unique, or left_edge.
-  uintptr_t right_edge;
-
-  if (index_start < index_end) {
-    // Left edge != right edge.
-
-    // Traverse left edge.
-    if (left_edge != 0) {
-      const uintptr_t ptr_base = IndexToOffset(index_start) + heap_begin_;
-      do {
-        const size_t shift = CTZ(left_edge);
-        mirror::Object* obj = reinterpret_cast<mirror::Object*>(ptr_base + shift * kAlignment);
-        visitor(obj);
-        if (kVisitOnce) {
-          return;
-        }
-        left_edge ^= (static_cast<uintptr_t>(1)) << shift;
-      } while (left_edge != 0);
+  // Scan the first and middle words together. Card-aligned ranges usually
+  // end on a word boundary, where index_end may be past the bitmap.
+  size_t i = index_start;
+  for (;;) {
+    if (i == index_end) {
+      word &= (static_cast<uintptr_t>(1) << bit_end) - 1;
     }
-
-    // Traverse the middle, full part.
-    for (size_t i = index_start + 1; i < index_end; ++i) {
-      uintptr_t w = bitmap_begin_[i].load(std::memory_order_relaxed);
-      if (w != 0) {
-        const uintptr_t ptr_base = IndexToOffset(i) + heap_begin_;
-        // Iterate on the bits set in word `w`, from the least to the most significant bit.
-        do {
-          const size_t shift = CTZ(w);
-          mirror::Object* obj = reinterpret_cast<mirror::Object*>(ptr_base + shift * kAlignment);
-          visitor(obj);
-          if (kVisitOnce) {
-            return;
-          }
-          w ^= (static_cast<uintptr_t>(1)) << shift;
-        } while (w != 0);
-      }
-    }
-
-    // Right edge is unique.
-    // But maybe we don't have anything to do: visit_end starts in a new word...
-    if (bit_end == 0) {
-      // Do not read memory, as it could be after the end of the bitmap.
-      right_edge = 0;
-    } else {
-      right_edge = bitmap_begin_[index_end];
-    }
-  } else {
-    // Right edge = left edge.
-    right_edge = left_edge;
-  }
-
-  // Right edge handling.
-  right_edge &= ((static_cast<uintptr_t>(1) << bit_end) - 1);
-  if (right_edge != 0) {
-    const uintptr_t ptr_base = IndexToOffset(index_end) + heap_begin_;
-    // Iterate on the bits set in word `right_edge`, from the least to the most significant bit.
-    do {
-      const size_t shift = CTZ(right_edge);
-      mirror::Object* obj = reinterpret_cast<mirror::Object*>(ptr_base + shift * kAlignment);
+    const uintptr_t base = IndexToOffset(i) + heap_begin_;
+    while (word != 0) {
+      mirror::Object* obj = reinterpret_cast<mirror::Object*>(base + CTZ(word) * kAlignment);
       visitor(obj);
       if (kVisitOnce) {
         return;
       }
-      right_edge ^= (static_cast<uintptr_t>(1)) << shift;
-    } while (right_edge != 0);
+      word &= word - 1;
+    }
+    if (i == index_end) {
+      return;
+    }
+    if (++i == index_end) {
+      if (bit_end == 0) {
+        return;
+      }
+      word = bitmap_begin_[i];
+    } else {
+      word = bitmap_begin_[i].load(std::memory_order_relaxed);
+    }
   }
 #endif
 }

@@ -245,6 +245,32 @@ TYPED_TEST(SpaceBitmapTest, VisitorAlignment) {
   RunTest<SpaceBitmap>(TypeParam::GetObjectAlignment(), count_test_fn);
 }
 
+TYPED_TEST(SpaceBitmapTest, VisitOnceAcrossWords) {
+  uint8_t* heap = reinterpret_cast<uint8_t*>(0x10000000);
+  auto bitmap = TypeParam::SpaceBitmap::Create("test bitmap", heap, 16 * MB);
+  const size_t stride = TypeParam::GetObjectAlignment();
+  auto address = [&](size_t i) { return reinterpret_cast<uintptr_t>(heap + i * stride); };
+  const size_t boundary = kBitsPerIntPtrT;
+  for (size_t i : {boundary - 1, boundary, 2 * boundary + 1}) {
+    bitmap.Set(reinterpret_cast<mirror::Object*>(address(i)));
+  }
+
+  // Skip the previous mark and exclude the mark at the upper bound.
+  size_t count = 0;
+  auto visit = [&](mirror::Object* obj) {
+    EXPECT_EQ(address(boundary), reinterpret_cast<uintptr_t>(obj));
+    ++count;
+  };
+  bitmap.template VisitMarkedRange<true>(address(boundary), address(3 * boundary), visit);
+  EXPECT_EQ(1u, count);
+  count = 0;
+  bitmap.VisitMarkedRange(address(boundary), address(2 * boundary + 1), visit);
+  EXPECT_EQ(1u, count);
+  count = 0;
+  bitmap.VisitMarkedRange(address(boundary + 1), address(2 * boundary), visit);
+  EXPECT_EQ(0u, count);
+}
+
 TYPED_TEST(SpaceBitmapTest, OrderAlignment) {
   using SpaceBitmap = typename TypeParam::SpaceBitmap;
   auto order_test_fn = [](SpaceBitmap* space_bitmap,
