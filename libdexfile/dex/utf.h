@@ -24,6 +24,10 @@
 #include <string_view>
 #include <type_traits>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "base/macros.h"
 
 /*
@@ -98,12 +102,49 @@ namespace detail {
 
 template <typename Char>
 NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
+  constexpr uint32_t k31_2 = 31u * 31u;
+  constexpr uint32_t k31_4 = k31_2 * k31_2;
+  constexpr uint32_t k31_8 = k31_4 * k31_4;
+#if defined(__SSE2__)
+  constexpr uint32_t k31_6 = k31_4 * k31_2;
+  const __m128i multiplier = _mm_set1_epi32(static_cast<int32_t>(k31_8));
+  const __m128i pair_weights = _mm_set1_epi32((1 << 16) | 31);
+
+  // Form four two-character hashes in each eight-character block. Keep the
+  // even and odd pairs in separate vectors so PMULUDQ can multiply the low
+  // 32 bits of each 64-bit lane directly.
+  __m128i even = _mm_setzero_si128();
+  __m128i odd = _mm_setzero_si128();
+  do {
+    __m128i words;
+    if constexpr (sizeof(Char) == 1) {
+      __m128i bytes = _mm_setzero_si128();
+      __builtin_memcpy(&bytes, chars, 8);
+      words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+    } else {
+      __builtin_memcpy(&words, chars, sizeof(words));
+      words = _mm_xor_si128(words, _mm_set1_epi16(INT16_MIN));
+    }
+    __m128i pairs = _mm_madd_epi16(words, pair_weights);
+    if constexpr (sizeof(Char) == 2) {
+      // Undo the bias used to place the unsigned inputs in the signed 16-bit range.
+      pairs = _mm_add_epi32(pairs, _mm_set1_epi32(32768 * (31 + 1)));
+    }
+    even = _mm_add_epi32(_mm_mul_epu32(even, multiplier), pairs);
+    odd = _mm_add_epi32(_mm_mul_epu32(odd, multiplier), _mm_srli_epi64(pairs, 32));
+    chars += 8;
+    char_count -= 8;
+  } while (char_count >= 8);
+
+  // Weight the pair hashes in Java's polynomial order and sum the low lanes.
+  even = _mm_mul_epu32(even, _mm_set_epi32(0, k31_2, 0, k31_6));
+  odd = _mm_mul_epu32(odd, _mm_set_epi32(0, 1, 0, k31_4));
+  const __m128i sums = _mm_add_epi32(even, odd);
+  uint32_t hash = _mm_cvtsi128_si32(_mm_add_epi32(sums, _mm_srli_si128(sums, 8)));
+#else
   typedef Char CharVector __attribute__((vector_size(4 * sizeof(Char))));
   using HashVector = uint32_t __attribute__((vector_size(16)));
-  constexpr uint32_t k31_2 = 31u * 31u;
   constexpr uint32_t k31_3 = k31_2 * 31u;
-  constexpr uint32_t k31_4 = k31_3 * 31u;
-  constexpr uint32_t k31_8 = k31_4 * k31_4;
   constexpr HashVector kWeights = {k31_3, k31_2, 31u, 1u};
 
   // Each lane accumulates the characters at one position in an eight-character block.
@@ -123,6 +164,7 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   // Combine the lanes in Java's polynomial order. Unsigned arithmetic wraps modulo 2^32.
   HashVector weighted = (first * k31_4 + second) * kWeights;
   uint32_t hash = weighted[0] + weighted[1] + weighted[2] + weighted[3];
+#endif
   while (char_count--) {
     hash = hash * 31u + *chars++;
   }
@@ -145,7 +187,7 @@ int32_t ComputeUtf16Hash(const MemoryType* chars, size_t char_count) {
 #if defined(__aarch64__)
   constexpr size_t kSimdThreshold = 64;
 #else
-  constexpr size_t kSimdThreshold = 16;
+  constexpr size_t kSimdThreshold = 8;
 #endif
   if (char_count >= kSimdThreshold) {
     return detail::ComputeUtf16HashSimd(
