@@ -306,6 +306,22 @@ static void ConvertUtf16ToModifiedUtf8_reference(char* utf8_out, const uint16_t*
   }
 }
 
+TEST_F(UtfTest, CountAcrossBlockBoundaries) {
+  // Exercise every position relative to the byte and UTF-16 block boundaries.
+  for (size_t prefix = 0; prefix <= 33; ++prefix) {
+    std::vector<uint16_t> input(prefix, 'a');
+    input.insert(input.end(), {0xd800, 0xdc00, 0, 0x7f, 0x80, 0x7ff, 0x800, 0xdfff, 0xdbff});
+    input.resize(input.size() + 17u, 'b');
+    for (size_t n = prefix; n <= input.size(); ++n) {
+      const size_t bytes = CountModifiedUtf8BytesInUtf16_reference(input.data(), n);
+      EXPECT_EQ(bytes, CountModifiedUtf8BytesInUtf16(input.data(), n));
+      std::vector<char> encoded(bytes + 1u, 0);
+      ConvertUtf16ToModifiedUtf8_reference(encoded.data(), input.data(), n);
+      EXPECT_EQ(n, CountModifiedUtf8Chars(encoded.data(), bytes));
+    }
+  }
+}
+
 TEST_F(UtfTest, ConvertFixedWidthRuns) {
   for (size_t length : { 7u, 8u, 9u, 15u, 16u, 17u }) {
     for (bool three_bytes : {false, true}) {

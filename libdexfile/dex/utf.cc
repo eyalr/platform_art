@@ -55,6 +55,18 @@ size_t CountModifiedUtf8Chars(const char* utf8, size_t byte_count) {
   DCHECK_LE(byte_count, strlen(utf8));
   size_t len = 0;
   const char* end = utf8 + byte_count;
+  // Skip complete ASCII words. The first word with a high bit set and
+  // any partial word start at a character boundary for the scalar decoder.
+  while (byte_count >= 8u) {
+    uint64_t word;
+    __builtin_memcpy(&word, utf8, sizeof(word));
+    if ((word & 0x8080808080808080ULL) != 0u) {
+      break;
+    }
+    utf8 += 8;
+    byte_count -= 8;
+    len += 8;
+  }
   for (; utf8 < end; ++utf8) {
     int ic = *utf8;
     len++;
@@ -294,8 +306,30 @@ int CompareModifiedUtf8ToUtf16AsCodePointValues(const char* utf8, const uint16_t
 }
 
 size_t CountModifiedUtf8BytesInUtf16(const uint16_t* chars, size_t char_count) {
+  if (char_count == 0u) {
+    return 0u;
+  }
   // FIXME: We should not emit 4-byte sequences. Bug: 192935764
   size_t result = 0;
+#if defined(__clang__) && (defined(__aarch64__) || defined(__SSE2__))
+  using Block = uint16_t __attribute__((vector_size(16)));
+  // Each unit takes one byte, plus one for NUL or non-ASCII and another for
+  // U+0800 and above. Charge the two-byte surrogate pair discount to the lead,
+  // even when its trail is in the next block or the scalar tail.
+  while (char_count > 8u) {
+    Block current;
+    Block next;
+    __builtin_memcpy(&current, chars, sizeof(current));
+    __builtin_memcpy(&next, chars + 1, sizeof(next));
+    const auto two = (current - 1u) >= 0x7fu;
+    const auto three = current >= 0x800u;
+    const auto pair = ((current >> 10) == 0x36u) & ((next >> 10) == 0x37u);
+    // True comparison lanes are -1.
+    result += 8 + __builtin_reduce_add(pair + pair - two - three);
+    chars += 8;
+    char_count -= 8;
+  }
+#endif
   auto append = [&]([[maybe_unused]] char c) { ++result; };
   ConvertUtf16ToUtf8</*kUseShortZero=*/ false,
                      /*kUse4ByteSequence=*/ true,
