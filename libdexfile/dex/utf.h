@@ -102,8 +102,12 @@ void ConvertUtf16ToModifiedUtf8(char* utf8_out, size_t byte_count,
 #if defined(__aarch64__) || defined(__SSE2__)
 namespace detail {
 
+#if defined(__aarch64__)
+NO_INLINE inline int32_t ComputeUtf16HashSimd(const void* data, size_t char_count, bool compressed) {
+#else
 template <typename Char>
 NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
+#endif
   constexpr uint32_t k31_2 = 31u * 31u;
   constexpr uint32_t k31_4 = k31_2 * k31_2;
   constexpr uint32_t k31_8 = k31_4 * k31_4;
@@ -143,6 +147,9 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   odd = _mm_mul_epu32(odd, _mm_set_epi32(0, 1, 0, k31_4));
   const __m128i sums = _mm_add_epi32(even, odd);
   uint32_t hash = _mm_cvtsi128_si32(_mm_add_epi32(sums, _mm_srli_si128(sums, 8)));
+  while (char_count--) {
+    hash = hash * 31u + *chars++;
+  }
 #else
   constexpr uint32_t k31_3 = k31_2 * 31u;
   constexpr uint32_t k31_16 = k31_8 * k31_8;
@@ -153,34 +160,48 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   uint32x4_t second = vdupq_n_u32(0);
   uint32x4_t third = vdupq_n_u32(0);
   uint32x4_t fourth = vdupq_n_u32(0);
-  do {
-    uint16x8_t lo;
-    uint16x8_t hi;
-    if constexpr (sizeof(Char) == 1) {
-      const uint8x16_t bytes = vld1q_u8(chars);
-      lo = vmovl_u8(vget_low_u8(bytes));
-      hi = vmovl_high_u8(bytes);
-    } else {
-      lo = vld1q_u16(chars);
-      hi = vld1q_u16(chars + 8);
-    }
+  // Select the load width once. Both loops share the reduction and final weights.
+  auto accumulate = [&](uint16x8_t lo, uint16x8_t hi) {
     first = vaddw_u16(vmulq_n_u32(first, k31_16), vget_low_u16(lo));
     second = vaddw_high_u16(vmulq_n_u32(second, k31_16), lo);
     third = vaddw_u16(vmulq_n_u32(third, k31_16), vget_low_u16(hi));
     fourth = vaddw_high_u16(vmulq_n_u32(fourth, k31_16), hi);
-    chars += 16;
-    char_count -= 16;
-  } while (char_count >= 16);
+  };
+  if (compressed) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    do {
+      const uint8x16_t block = vld1q_u8(bytes);
+      accumulate(vmovl_u8(vget_low_u8(block)), vmovl_high_u8(block));
+      bytes += 16;
+      char_count -= 16;
+    } while (char_count >= 16);
+    data = bytes;
+  } else {
+    const auto* words = static_cast<const uint16_t*>(data);
+    do {
+      accumulate(vld1q_u16(words), vld1q_u16(words + 8));
+      words += 16;
+      char_count -= 16;
+    } while (char_count >= 16);
+    data = words;
+  }
 
   // Fold the halves, then the quarters, in Java polynomial order modulo 2^32.
   first = vmlaq_n_u32(third, first, k31_8);
   second = vmlaq_n_u32(fourth, second, k31_8);
   const uint32x4_t folded = vmlaq_n_u32(second, first, k31_4);
   uint32_t hash = vaddvq_u32(vmulq_u32(folded, vld1q_u32(kWeights)));
-#endif
-  while (char_count--) {
-    hash = hash * 31u + *chars++;
+  auto finish = [&](auto* tail) {
+    while (char_count--) {
+      hash = hash * 31u + *tail++;
+    }
+  };
+  if (compressed) {
+    finish(static_cast<const uint8_t*>(data));
+  } else {
+    finish(static_cast<const uint16_t*>(data));
   }
+#endif
   return static_cast<int32_t>(hash);
 }
 
@@ -203,8 +224,12 @@ int32_t ComputeUtf16Hash(const MemoryType* chars, size_t char_count) {
   constexpr size_t kSimdThreshold = 8;
 #endif
   if (char_count >= kSimdThreshold) {
+#if defined(__aarch64__)
+    return detail::ComputeUtf16HashSimd(chars, char_count, sizeof(MemoryType) == 1);
+#else
     return detail::ComputeUtf16HashSimd(
         reinterpret_cast<const UnsignedMemoryType*>(chars), char_count);
+#endif
   }
 #endif
   uint32_t hash = 0;
