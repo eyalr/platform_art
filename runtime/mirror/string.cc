@@ -16,6 +16,12 @@
 
 #include "string-alloc-inl.h"
 
+#if defined(__AARCH64EL__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "arch/memcmp16.h"
 #include "array-alloc-inl.h"
 #include "base/array_ref.h"
@@ -49,15 +55,105 @@ int32_t String::FastIndexOf(int32_t ch, int32_t start) {
   }
 }
 
+namespace {
+
+#if defined(__AARCH64EL__) || defined(__SSE2__)
+template <typename T>
+auto SplatCharacter(T ch) {
+#if defined(__AARCH64EL__)
+  if constexpr (sizeof(T) == 1) {
+    return vdupq_n_u8(ch);
+  } else {
+    return vdupq_n_u16(ch);
+  }
+#else
+  if constexpr (sizeof(T) == 1) {
+    return _mm_set1_epi8(static_cast<char>(ch));
+  } else {
+    return _mm_set1_epi16(static_cast<int16_t>(ch));
+  }
+#endif
+}
+
+template <typename T, typename Vector>
+auto CharacterMatchMask(const T* p, Vector needle) {
+#if defined(__AARCH64EL__)
+  uint16x8_t matches;
+  if constexpr (sizeof(T) == 1) {
+    matches = vreinterpretq_u16_u8(vceqq_u8(vld1q_u8(p), needle));
+  } else {
+    matches = vceqq_u16(vld1q_u16(p), needle);
+  }
+  // Keep four bits per input byte. Each 16-bit comparison contributes two
+  // adjacent nibbles, so the highest set bit identifies the last match.
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(matches, 4)), 0);
+#else
+  const __m128i block = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p));
+  if constexpr (sizeof(T) == 1) {
+    return static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(block, needle)));
+  } else {
+    return static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi16(block, needle)));
+  }
+#endif
+}
+#endif
+
+template <typename T>
+int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
+  int32_t last = count - 1;
+  if (chars[last] == ch) {
+    return last;
+  }
+#if defined(__AARCH64EL__) || defined(__SSE2__)
+  constexpr int32_t kLanes = 16 / sizeof(T);
+#if defined(__AARCH64EL__)
+  constexpr int kMaskBitsPerLane = 4 * sizeof(T);
+#else
+  constexpr int kMaskBitsPerLane = sizeof(T);
+#endif
+  if (count >= kLanes) {
+    if (static_cast<T>(ch) != ch) {
+      return -1;
+    }
+    const auto needle = SplatCharacter(static_cast<T>(ch));
+    do {
+      count -= kLanes;
+      const auto mask = CharacterMatchMask(chars + count, needle);
+      if (mask != 0) {
+#if defined(__AARCH64EL__)
+        const int last_bit = 63 - __builtin_clzll(mask);
+#else
+        const int last_bit = 31 - __builtin_clz(mask);
+#endif
+        return count + last_bit / kMaskBitsPerLane;
+      }
+    } while (count >= kLanes);
+    last = count;
+  }
+#endif
+  // The remaining prefix is shorter than one block.
+#if defined(__clang__) && (defined(__AARCH64EL__) || defined(__SSE2__))
+#pragma clang loop unroll_count(4)
+#endif
+  while (last != 0) {
+    if (chars[--last] == ch) {
+      return last;
+    }
+  }
+  return -1;
+}
+
+}  // namespace
+
 int32_t String::LastIndexOf(int32_t ch) {
   int32_t count = GetLength();
   if (count == 0) {
     return -1;
   }
   if (IsCompressed()) {
-    return LastIndexOf<uint8_t>(GetValueCompressed(), ch, count - 1);
+    return FindLastIndex(GetValueCompressed(), count, ch);
   } else {
-    return LastIndexOf<uint16_t>(GetValue(), ch, count - 1);
+    return FindLastIndex(GetValue(), count, ch);
   }
 }
 

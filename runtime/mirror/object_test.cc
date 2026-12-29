@@ -522,6 +522,27 @@ TEST_F(ObjectTest, StringCompareTo) {
   EXPECT_GT(0, string_5->CompareTo(string.Get()));
 }
 
+TEST_F(ObjectTest, StringLastIndexOf) {
+  ScopedObjectAccess soa(Thread::Current());
+  uint16_t data[33];
+  for (uint16_t fill : {0x61, 0x4e00}) {
+    for (int32_t length = 0; length <= 33; ++length) {
+      for (int32_t hit = -1; hit < length; ++hit) {
+        for (int32_t i = 0; i < length; ++i) {
+          data[i] = (i == hit || i == hit - 3) ? '/' : fill;
+        }
+        StackHandleScope<1> hs(soa.Self());
+        Handle<String> text(hs.NewHandle(String::AllocFromUtf16(soa.Self(), length, data)));
+        ASSERT_NE(text.Get(), nullptr);
+        EXPECT_EQ(hit, text->LastIndexOf('/'));
+        EXPECT_EQ(-1, text->LastIndexOf(0x012f));
+        EXPECT_EQ(-1, text->LastIndexOf(0x1002f));
+        EXPECT_EQ(-1, text->LastIndexOf(-1));
+      }
+    }
+  }
+}
+
 TEST_F(ObjectTest, StringLength) {
   ScopedObjectAccess soa(Thread::Current());
   StackHandleScope<1> hs(soa.Self());
