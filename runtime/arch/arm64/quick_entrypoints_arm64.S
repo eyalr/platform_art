@@ -1929,122 +1929,107 @@ END art_quick_deoptimize_from_compiled_code
     /*
      * String's indexOf.
      *
-     * TODO: Not very optimized.
      * On entry:
      *    x0:   string object (known non-null)
      *    w1:   char to match (known <= 0xFFFF)
      *    w2:   Starting offset in string data
      */
 ENTRY art_quick_indexof
-#if (STRING_COMPRESSION_FEATURE)
-    ldr   w4, [x0, #MIRROR_STRING_COUNT_OFFSET]
-#else
     ldr   w3, [x0, #MIRROR_STRING_COUNT_OFFSET]
-#endif
     add   x0, x0, #MIRROR_STRING_VALUE_OFFSET
-#if (STRING_COMPRESSION_FEATURE)
-    /* w4 holds count (with flag) and w3 holds actual length */
-    lsr   w3, w4, #1
-#endif
-    /* Clamp start to [0..count] */
     cmp   w2, #0
     csel  w2, wzr, w2, lt
-    cmp   w2, w3
-    csel  w2, w3, w2, gt
+#if (STRING_COMPRESSION_FEATURE)
+    mov   w4, w3
+    lsr   w3, w3, #1
+#endif
+    subs  w5, w3, w2
+    b.le  .Lindexof_nomatch
 
-    /* Save a copy to compute result */
-    mov   x5, x0
+    // w2 is the current character index, w3 the length, w5 the remaining count.
+    // Check the first character before setting up a vector. For a short suffix
+    // overlap the final vector with the previous one, keeping loads in bounds.
+.macro INDEXOF_SCAN lanes, count, shift, load, bits
+    \load w6, [x0, x2, lsl #\shift]
+    cmp   w6, w1
+    b.eq  .Lindexof_scalar_match
+    cmp   w5, #\count
+    .if \shift
+    b.lt  .Lindexof_short_utf16
+    .else
+    b.lt  .Lindexof_tail\@
+    .endif
+    dup   v0.\lanes, w1
+    sub   w5, w3, #\count
+.Lindexof_block\@:
+    add   x6, x0, x2, lsl #\shift
+    ldr   q1, [x6]
+    cmeq  v1.\lanes, v1.\lanes, v0.\lanes
+    // SHRN leaves four bits per matching byte or eight per matching halfword.
+    shrn  v1.8b, v1.8h, #4
+    fmov  x6, d1
+    cbnz  x6, .Lindexof_found\@
+    cmp   w2, w5
+    b.eq  .Lindexof_nomatch
+    add   w2, w2, #\count
+    cmp   w2, w5
+    csel  w2, w2, w5, lt
+    b     .Lindexof_block\@
+.Lindexof_found\@:
+    rbit  x6, x6
+    clz   x6, x6
+    add   x0, x2, x6, lsr #\bits
+    ret
+    .if \shift
+.Lindexof_short_utf16:
+    // Four to seven halfwords fit in two possibly overlapping 64-bit loads.
+    cmp   w5, #4
+    b.lt  .Lindexof_tail\@
+    dup   v0.4h, w1
+    add   x6, x0, x2, lsl #1
+    ldr   d1, [x6]
+    cmeq  v1.4h, v1.4h, v0.4h
+    fmov  x6, d1
+    cbnz  x6, .Lindexof_short_found
+    sub   w2, w3, #4
+    add   x6, x0, x2, lsl #1
+    ldr   d1, [x6]
+    cmeq  v1.4h, v1.4h, v0.4h
+    fmov  x6, d1
+    cbz   x6, .Lindexof_nomatch
+.Lindexof_short_found:
+    rbit  x6, x6
+    clz   x6, x6
+    add   x0, x2, x6, lsr #4
+    ret
+    .endif
+.Lindexof_tail\@:
+    add   w2, w2, #1
+    cmp   w2, w3
+    b.eq  .Lindexof_nomatch
+    \load w6, [x0, x2, lsl #\shift]
+    cmp   w6, w1
+    b.ne  .Lindexof_tail\@
+    b     .Lindexof_scalar_match
+.endm
 
 #if (STRING_COMPRESSION_FEATURE)
-    tbz   w4, #0, .Lstring_indexof_compressed
+    tbz   w4, #0, .Lindexof_compressed
 #endif
-    /* Build pointer to start of data to compare and pre-bias */
-    add   x0, x0, x2, lsl #1
-    sub   x0, x0, #2
-    /* Compute iteration count */
-    sub   w2, w3, w2
-
-    /*
-     * At this point we have:
-     *  x0: start of the data to test
-     *  w1: char to compare
-     *  w2: iteration count
-     *  x5: original start of string data
-     */
-
-    subs  w2, w2, #4
-    b.lt  .Lindexof_remainder
-
-.Lindexof_loop4:
-    ldrh  w6, [x0, #2]!
-    ldrh  w7, [x0, #2]!
-    ldrh  wIP0, [x0, #2]!
-    ldrh  wIP1, [x0, #2]!
-    cmp   w6, w1
-    b.eq  .Lmatch_0
-    cmp   w7, w1
-    b.eq  .Lmatch_1
-    cmp   wIP0, w1
-    b.eq  .Lmatch_2
-    cmp   wIP1, w1
-    b.eq  .Lmatch_3
-    subs  w2, w2, #4
-    b.ge  .Lindexof_loop4
-
-.Lindexof_remainder:
-    adds  w2, w2, #4
-    b.eq  .Lindexof_nomatch
-
-.Lindexof_loop1:
-    ldrh  w6, [x0, #2]!
-    cmp   w6, w1
-    b.eq  .Lmatch_3
-    subs  w2, w2, #1
-    b.ne  .Lindexof_loop1
-
+    INDEXOF_SCAN 8h, 8, 1, ldrh, 3
+#if (STRING_COMPRESSION_FEATURE)
+.Lindexof_compressed:
+    cmp   w1, #0xff
+    b.hi  .Lindexof_nomatch
+    INDEXOF_SCAN 16b, 16, 0, ldrb, 2
+#endif
+.purgem INDEXOF_SCAN
+.Lindexof_scalar_match:
+    mov   w0, w2
+    ret
 .Lindexof_nomatch:
     mov   x0, #-1
     ret
-
-.Lmatch_0:
-    sub   x0, x0, #6
-    sub   x0, x0, x5
-    asr   x0, x0, #1
-    ret
-.Lmatch_1:
-    sub   x0, x0, #4
-    sub   x0, x0, x5
-    asr   x0, x0, #1
-    ret
-.Lmatch_2:
-    sub   x0, x0, #2
-    sub   x0, x0, x5
-    asr   x0, x0, #1
-    ret
-.Lmatch_3:
-    sub   x0, x0, x5
-    asr   x0, x0, #1
-    ret
-#if (STRING_COMPRESSION_FEATURE)
-   /*
-    * Comparing compressed string character-per-character with
-    * input character
-    */
-.Lstring_indexof_compressed:
-    add   x0, x0, x2
-    sub   x0, x0, #1
-    sub   w2, w3, w2
-.Lstring_indexof_compressed_loop:
-    subs  w2, w2, #1
-    b.lt  .Lindexof_nomatch
-    ldrb  w6, [x0, #1]!
-    cmp   w6, w1
-    b.eq  .Lstring_indexof_compressed_matched
-    b     .Lstring_indexof_compressed_loop
-.Lstring_indexof_compressed_matched:
-    sub   x0, x0, x5
-    ret
-#endif
 END art_quick_indexof
 
     .extern artStringBuilderAppend

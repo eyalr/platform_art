@@ -1,0 +1,1 @@
+Check String.indexOf for compressed and UTF-16 inputs at vector boundaries and arbitrary starts.
