@@ -377,6 +377,45 @@ inline static bool HasConsistentPackedTypes(HInstruction* input, DataType::Type 
   return HVecOperation::ToSignedType(input_type) == HVecOperation::ToSignedType(type);
 }
 
+#ifdef ART_ENABLE_CODEGEN_arm64
+// An integer comparison with 1 in each matching lane and 0 in each non-matching lane.
+class HVecCompare final : public HVecBinaryOperation {
+ public:
+  HVecCompare(ArenaAllocator* allocator,
+              HInstruction* left,
+              HInstruction* right,
+              IfCondition condition,
+              size_t vector_length,
+              uint32_t dex_pc)
+      : HVecBinaryOperation(kVecCompare,
+                            allocator,
+                            left,
+                            right,
+                            DataType::Type::kInt32,
+                            vector_length,
+                            dex_pc),
+        condition_(condition) {
+    DCHECK(HasConsistentPackedTypes(left, DataType::Type::kInt32));
+    DCHECK(HasConsistentPackedTypes(right, DataType::Type::kInt32));
+  }
+
+  IfCondition GetCondition() const { return condition_; }
+
+  bool InstructionDataEquals(const HInstruction* other) const override {
+    return HVecBinaryOperation::InstructionDataEquals(other) &&
+           GetCondition() == other->AsVecCompare()->GetCondition();
+  }
+
+  DECLARE_INSTRUCTION(VecCompare);
+
+ protected:
+  DEFAULT_COPY_CONSTRUCTOR(VecCompare);
+
+ private:
+  const IfCondition condition_;
+};
+#endif
+
 //
 // Definitions of concrete unary vector operations in HIR.
 //

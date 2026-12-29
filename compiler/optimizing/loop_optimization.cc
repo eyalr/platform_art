@@ -1912,6 +1912,41 @@ bool HLoopOptimization::VectorizeUse(LoopNode* node,
       }
     }
     return false;
+#ifdef ART_ENABLE_CODEGEN_arm64
+  } else if (instruction->IsCondition()) {
+    // A materialized integer comparison, such as the input to a count reduction.
+    // Keep the comparison at its original width and produce integer 0/1 lanes.
+    if (compiler_options_->GetInstructionSet() != InstructionSet::kArm64 ||
+        IsInPredicatedVectorizationMode() ||
+        type != DataType::Type::kInt32) {
+      return false;
+    }
+    HCondition* condition = instruction->AsCondition();
+    HInstruction* left = condition->InputAt(0);
+    HInstruction* right = condition->InputAt(1);
+    if (left->GetType() != type ||
+        right->GetType() != type ||
+        !VectorizeUse(node, left, generate_code, type, restrictions) ||
+        !VectorizeUse(node, right, generate_code, type, restrictions)) {
+      return false;
+    }
+    if (generate_code) {
+      HInstruction* lhs = vector_map_->Get(left);
+      HInstruction* rhs = vector_map_->Get(right);
+      uint32_t dex_pc = instruction->GetDexPc();
+      IfCondition comparison = condition->GetCondition();
+      HInstruction* result;
+      if (synthesis_mode_ == LoopSynthesisMode::kVector) {
+        result = new (global_allocator_) HVecCompare(
+            global_allocator_, lhs, rhs, comparison, vector_length_, dex_pc);
+      } else {
+        DCHECK_EQ(synthesis_mode_, LoopSynthesisMode::kSequential);
+        result = HCondition::Create(graph_, comparison, lhs, rhs, dex_pc);
+      }
+      vector_map_->Put(instruction, result);
+    }
+    return true;
+#endif
   } else if (instruction->IsNeg() || instruction->IsNot() || instruction->IsBooleanNot()) {
     // Accept unary operator for vectorizable operand.
     HInstruction* opa = instruction->InputAt(0);
@@ -2425,6 +2460,17 @@ HInstruction* HLoopOptimization::GenerateVecOp(HInstruction* org,
         new (global_allocator_) HNot(org_type, opa, dex_pc));
     case HInstruction::kBooleanNot:
       DCHECK(opb == nullptr);
+      if (synthesis_mode_ == LoopSynthesisMode::kVector &&
+          type == DataType::Type::kInt32 &&
+          compiler_options_->GetInstructionSet() == InstructionSet::kArm64 &&
+          !IsInPredicatedVectorizationMode()) {
+        // Integer comparison lanes contain 0 or 1, so invert only the low bit.
+        HInstruction* one = graph_->GetIntConstant(1);
+        GenerateVecInv(one, type);
+        vector = new (global_allocator_) HVecXor(
+            global_allocator_, opa, vector_map_->Get(one), type, vector_length_, dex_pc);
+        break;
+      }
       GENERATE_VEC(
         new (global_allocator_) HVecNot(global_allocator_, opa, type, vector_length_, dex_pc),
         new (global_allocator_) HBooleanNot(opa, dex_pc));

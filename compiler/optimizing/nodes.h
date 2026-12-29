@@ -1453,6 +1453,12 @@ class HLoopInformationOutwardIterator : public ValueObject {
 
 #define FOR_EACH_CONCRETE_INSTRUCTION_ARM64(M)
 
+#ifdef ART_ENABLE_CODEGEN_arm64
+#define FOR_EACH_CONCRETE_INSTRUCTION_ARM64_NEON(M) M(VecCompare, VecBinaryOperation)
+#else
+#define FOR_EACH_CONCRETE_INSTRUCTION_ARM64_NEON(M)
+#endif
+
 #if defined(ART_ENABLE_CODEGEN_riscv64)
 #define FOR_EACH_CONCRETE_INSTRUCTION_RISCV64(M) M(Riscv64ShiftAdd, Instruction)
 #else
@@ -1484,6 +1490,7 @@ class HLoopInformationOutwardIterator : public ValueObject {
   FOR_EACH_CONCRETE_INSTRUCTION_SHARED(M)                               \
   FOR_EACH_CONCRETE_INSTRUCTION_ARM(M)                                  \
   FOR_EACH_CONCRETE_INSTRUCTION_ARM64(M)                                \
+  FOR_EACH_CONCRETE_INSTRUCTION_ARM64_NEON(M)                           \
   FOR_EACH_CONCRETE_INSTRUCTION_RISCV64(M)                              \
   FOR_EACH_CONCRETE_INSTRUCTION_X86(M)                                  \
   FOR_EACH_CONCRETE_INSTRUCTION_X86_64(M)                               \

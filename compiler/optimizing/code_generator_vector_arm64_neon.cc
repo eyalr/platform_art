@@ -431,6 +431,53 @@ static void CreateVecBinOpLocations(ArenaAllocator* allocator, HVecBinaryOperati
   }
 }
 
+void LocationsBuilderARM64Neon::VisitVecCompare(HVecCompare* instruction) {
+  CreateVecBinOpLocations(GetGraph()->GetAllocator(), instruction);
+}
+
+void InstructionCodeGeneratorARM64Neon::VisitVecCompare(HVecCompare* instruction) {
+  DCHECK_EQ(4u, instruction->GetVectorLength());
+  LocationSummary* locations = instruction->GetLocations();
+  VRegister lhs = VRegisterFrom(locations->InAt(0)).V4S();
+  VRegister rhs = VRegisterFrom(locations->InAt(1)).V4S();
+  VRegister dst = VRegisterFrom(locations->Out()).V4S();
+  switch (instruction->GetCondition()) {
+    case kCondEQ:
+      __ Cmeq(dst, lhs, rhs);
+      break;
+    case kCondNE:
+      __ Cmeq(dst, lhs, rhs);
+      __ Not(dst.V16B(), dst.V16B());
+      break;
+    case kCondLT:
+      __ Cmgt(dst, rhs, lhs);
+      break;
+    case kCondLE:
+      __ Cmge(dst, rhs, lhs);
+      break;
+    case kCondGT:
+      __ Cmgt(dst, lhs, rhs);
+      break;
+    case kCondGE:
+      __ Cmge(dst, lhs, rhs);
+      break;
+    case kCondB:
+      __ Cmhi(dst, rhs, lhs);
+      break;
+    case kCondBE:
+      __ Cmhs(dst, rhs, lhs);
+      break;
+    case kCondA:
+      __ Cmhi(dst, lhs, rhs);
+      break;
+    case kCondAE:
+      __ Cmhs(dst, lhs, rhs);
+      break;
+  }
+  // NEON comparisons produce all bits set for true. Java uses 1.
+  __ Neg(dst, dst);
+}
+
 void LocationsBuilderARM64Neon::VisitVecAdd(HVecAdd* instruction) {
   CreateVecBinOpLocations(GetGraph()->GetAllocator(), instruction);
 }

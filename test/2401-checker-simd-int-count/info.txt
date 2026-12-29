@@ -1,0 +1,2 @@
+Test ARM64 Advanced SIMD vectorization of integer counts based on
+equality, inequality, and ASCII digit classification.
