@@ -75,20 +75,46 @@ auto SplatCharacter(T ch) {
 #endif
 }
 
+template <typename T>
+auto LoadCharacters(const T* p) {
+#if defined(__AARCH64EL__)
+  if constexpr (sizeof(T) == 1) {
+    return vld1q_u8(p);
+  } else {
+    return vld1q_u16(p);
+  }
+#else
+  return _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p));
+#endif
+}
+
+template <typename T>
+auto LoadHalfBlocks(const T* first, const T* last) {
+#if defined(__AARCH64EL__)
+  if constexpr (sizeof(T) == 1) {
+    return vcombine_u8(vld1_u8(first), vld1_u8(last));
+  } else {
+    return vcombine_u16(vld1_u16(first), vld1_u16(last));
+  }
+#else
+  return _mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i_u*>(first)),
+                            _mm_loadl_epi64(reinterpret_cast<const __m128i_u*>(last)));
+#endif
+}
+
 template <typename T, typename Vector>
-auto CharacterMatchMask(const T* p, Vector needle) {
+auto CharacterMatchMask(Vector block, Vector needle) {
 #if defined(__AARCH64EL__)
   uint16x8_t matches;
   if constexpr (sizeof(T) == 1) {
-    matches = vreinterpretq_u16_u8(vceqq_u8(vld1q_u8(p), needle));
+    matches = vreinterpretq_u16_u8(vceqq_u8(block, needle));
   } else {
-    matches = vceqq_u16(vld1q_u16(p), needle);
+    matches = vceqq_u16(block, needle);
   }
-  // Keep four bits per input byte. Each 16-bit comparison contributes two
-  // adjacent nibbles, so the highest set bit identifies the last match.
+  // Keep four mask bits per input byte, including both bytes of each
+  // matching UTF-16 code unit.
   return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(matches, 4)), 0);
 #else
-  const __m128i block = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p));
   if constexpr (sizeof(T) == 1) {
     return static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(block, needle)));
   } else {
@@ -96,47 +122,62 @@ auto CharacterMatchMask(const T* p, Vector needle) {
   }
 #endif
 }
+
+template <typename T, typename Mask>
+int32_t LastMatchingLane(Mask mask) {
+#if defined(__AARCH64EL__)
+  constexpr int kMaskBitsPerLane = 4 * sizeof(T);
+  return (63 - __builtin_clzll(mask)) / kMaskBitsPerLane;
+#else
+  constexpr int kMaskBitsPerLane = sizeof(T);
+  return (31 - __builtin_clz(mask)) / kMaskBitsPerLane;
+#endif
+}
 #endif
 
 template <typename T>
 int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
-  int32_t last = count - 1;
+  intptr_t last = count - 1;
+  if (last == 0) {
+    return chars[0] == ch ? 0 : -1;
+  }
   if (chars[last] == ch) {
     return last;
   }
 #if defined(__AARCH64EL__) || defined(__SSE2__)
   constexpr int32_t kLanes = 16 / sizeof(T);
-#if defined(__AARCH64EL__)
-  constexpr int kMaskBitsPerLane = 4 * sizeof(T);
-#else
-  constexpr int kMaskBitsPerLane = sizeof(T);
-#endif
-  if (count >= kLanes) {
+  constexpr int32_t kHalfLanes = kLanes / 2;
+  if (count >= kHalfLanes) {
+    if (chars[count - 2] == ch) {
+      return count - 2;
+    }
     if (static_cast<T>(ch) != ch) {
       return -1;
     }
     const auto needle = SplatCharacter(static_cast<T>(ch));
-    do {
+    while (count >= kLanes) {
       count -= kLanes;
-      const auto mask = CharacterMatchMask(chars + count, needle);
+      const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + count), needle);
       if (mask != 0) {
-#if defined(__AARCH64EL__)
-        const int last_bit = 63 - __builtin_clzll(mask);
-#else
-        const int last_bit = 31 - __builtin_clz(mask);
-#endif
-        return count + last_bit / kMaskBitsPerLane;
+        return count + LastMatchingLane<T>(mask);
       }
-    } while (count >= kLanes);
+    }
+    if (count >= kHalfLanes) {
+      // Two in-bounds eight-byte loads cover the remaining prefix. The
+      // high half can overlap the end of the low half.
+      const auto combined = LoadHalfBlocks(chars, chars + count - kHalfLanes);
+      const auto mask = CharacterMatchMask<T>(combined, needle);
+      if (mask == 0) {
+        return -1;
+      }
+      const int32_t lane = LastMatchingLane<T>(mask);
+      return lane < kHalfLanes ? lane : count - kLanes + lane;
+    }
     last = count;
   }
 #endif
-  // The remaining prefix is shorter than one block.
-#if defined(__clang__) && (defined(__AARCH64EL__) || defined(__SSE2__))
-#pragma clang loop unroll_count(4)
-#endif
-  while (last != 0) {
-    if (chars[--last] == ch) {
+  while (--last >= 0) {
+    if (chars[last] == ch) {
       return last;
     }
   }
