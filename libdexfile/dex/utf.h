@@ -24,7 +24,9 @@
 #include <string_view>
 #include <type_traits>
 
-#if defined(__SSE2__)
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -142,28 +144,39 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   const __m128i sums = _mm_add_epi32(even, odd);
   uint32_t hash = _mm_cvtsi128_si32(_mm_add_epi32(sums, _mm_srli_si128(sums, 8)));
 #else
-  typedef Char CharVector __attribute__((vector_size(4 * sizeof(Char))));
-  using HashVector = uint32_t __attribute__((vector_size(16)));
   constexpr uint32_t k31_3 = k31_2 * 31u;
-  constexpr HashVector kWeights = {k31_3, k31_2, 31u, 1u};
+  constexpr uint32_t k31_16 = k31_8 * k31_8;
+  const uint32x4_t weights = {k31_3, k31_2, 31u, 1u};
 
-  // Each lane accumulates the characters at one position in an eight-character block.
-  HashVector first = {};
-  HashVector second = {};
+  // Keep four independent chains, one lane per position in a 16-unit block.
+  uint32x4_t first = vdupq_n_u32(0);
+  uint32x4_t second = vdupq_n_u32(0);
+  uint32x4_t third = vdupq_n_u32(0);
+  uint32x4_t fourth = vdupq_n_u32(0);
   do {
-    CharVector first_chars;
-    CharVector second_chars;
-    __builtin_memcpy(&first_chars, chars, sizeof(first_chars));
-    __builtin_memcpy(&second_chars, chars + 4, sizeof(second_chars));
-    first = first * k31_8 + __builtin_convertvector(first_chars, HashVector);
-    second = second * k31_8 + __builtin_convertvector(second_chars, HashVector);
-    chars += 8;
-    char_count -= 8;
-  } while (char_count >= 8);
+    uint16x8_t lo;
+    uint16x8_t hi;
+    if constexpr (sizeof(Char) == 1) {
+      const uint8x16_t bytes = vld1q_u8(chars);
+      lo = vmovl_u8(vget_low_u8(bytes));
+      hi = vmovl_high_u8(bytes);
+    } else {
+      lo = vld1q_u16(chars);
+      hi = vld1q_u16(chars + 8);
+    }
+    first = vaddw_u16(vmulq_n_u32(first, k31_16), vget_low_u16(lo));
+    second = vaddw_high_u16(vmulq_n_u32(second, k31_16), lo);
+    third = vaddw_u16(vmulq_n_u32(third, k31_16), vget_low_u16(hi));
+    fourth = vaddw_high_u16(vmulq_n_u32(fourth, k31_16), hi);
+    chars += 16;
+    char_count -= 16;
+  } while (char_count >= 16);
 
-  // Combine the lanes in Java's polynomial order. Unsigned arithmetic wraps modulo 2^32.
-  HashVector weighted = (first * k31_4 + second) * kWeights;
-  uint32_t hash = weighted[0] + weighted[1] + weighted[2] + weighted[3];
+  // Fold the halves, then the quarters, in Java polynomial order modulo 2^32.
+  first = vmlaq_n_u32(third, first, k31_8);
+  second = vmlaq_n_u32(fourth, second, k31_8);
+  const uint32x4_t folded = vmlaq_n_u32(second, first, k31_4);
+  uint32_t hash = vaddvq_u32(vmulq_u32(folded, weights));
 #endif
   while (char_count--) {
     hash = hash * 31u + *chars++;
