@@ -112,6 +112,19 @@ public class Main {
       }
     }
 
+    for (int length : new int[] {4, 5, 7, 8, 9, 15, 16, 17}) {
+      byte[] bytes = new byte[length];
+      char[] chars = new char[length];
+      bytes[3] = Byte.MIN_VALUE;
+      chars[3] = Character.MAX_VALUE;
+      expect(3, $noinline$findByte(bytes, Byte.MIN_VALUE));
+      expect(3, $noinline$findChar(chars, Character.MAX_VALUE));
+      bytes[2] = Byte.MIN_VALUE;
+      chars[2] = Character.MAX_VALUE;
+      expect(2, $noinline$findByte(bytes, Byte.MIN_VALUE));
+      expect(2, $noinline$findChar(chars, Character.MAX_VALUE));
+    }
+
     for (int length : new int[] {1, 7, 8, 9, 15, 16, 17, 31, 32, 33}) {
       byte[] bytes = new byte[length];
       char[] chars = new char[length];

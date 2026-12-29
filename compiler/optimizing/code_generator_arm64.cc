@@ -2842,12 +2842,12 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
   UseScratchRegisterScope temps(GetVIXLAssembler());
   const Register scratch = temps.AcquireX();
   const Register remaining = temps.AcquireW();
-  Label dispatch, vector, first_hit, second_hit, chunk_miss, tail, tail_loop, tail_hit,
-      search_miss, done;
+  Label dispatch, vector, less_than_four, first_hit, second_hit, third_hit, pair_hit,
+      chunk_miss, tail, tail_loop, tail_hit, search_miss, done;
 
-  // Probe the first two elements before vector setup. The loop header proves
-  // that element zero exists on the first iteration.
-  constexpr int32_t kProbed = 2;
+  // The loop header proves that element zero exists on the first iteration.
+  // Keep the first two probes before the additional head and vector work.
+  constexpr int32_t kProbed = 4;
   const uint32_t element_size = 1u << shift;
   __ Cbnz(index, &dispatch);
   if (is_byte) {
@@ -2866,12 +2866,40 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
   }
   __ Cmp(scratch.W(), needle);
   __ B(eq, &second_hit);
+
+  // If both elements exist, compare indices two and three with a single
+  // conditional branch. When index two matches, preserve Z for the branch.
+  __ Cmp(length, kProbed);
+  __ B(lt, &less_than_four);
+  if (is_byte) {
+    __ Ldrsb(remaining, MemOperand(obj, offset + 2 * element_size));
+    __ Ldrsb(out, MemOperand(obj, offset + 3 * element_size));
+  } else {
+    __ Ldrh(remaining, MemOperand(obj, offset + 2 * element_size));
+    __ Ldrh(out, MemOperand(obj, offset + 3 * element_size));
+  }
+  __ Cmp(remaining, needle);
+  __ Ccmp(out, needle, ZFlag, ne);
+  __ B(eq, &pair_hit);
   __ Cmp(length, lanes);
   __ B(ge, &vector);
   __ Subs(remaining, length, kProbed);
   __ B(eq, &search_miss);
   __ Add(scratch, obj, offset + kProbed * element_size);
   __ B(&tail_loop);
+
+  __ Bind(&less_than_four);
+  // Lengths zero and one have already exited. Index two exists only at three.
+  __ Cmp(length, 2);
+  __ B(eq, &search_miss);
+  if (is_byte) {
+    __ Ldrsb(remaining, MemOperand(obj, offset + 2 * element_size));
+  } else {
+    __ Ldrh(remaining, MemOperand(obj, offset + 2 * element_size));
+  }
+  __ Cmp(remaining, needle);
+  __ B(eq, &third_hit);
+  __ B(&search_miss);
 
   __ Bind(&dispatch);
   __ Sub(scratch.W(), length, index);
@@ -2937,6 +2965,17 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
 
   __ Bind(&tail_hit);
   __ Sub(out, length, remaining);
+  __ B(&done);
+
+  __ Bind(&pair_hit);
+  // Prefer index two if both elements match.
+  __ Cmp(remaining, needle);
+  __ Mov(out, 2);
+  __ Cinc(out, out, ne);
+  __ B(&done);
+
+  __ Bind(&third_hit);
+  __ Mov(out, 2);
   __ B(&done);
 
   __ Bind(&first_hit);
