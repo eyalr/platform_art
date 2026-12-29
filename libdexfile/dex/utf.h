@@ -179,7 +179,8 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   } else {
     const auto* words = static_cast<const uint16_t*>(data);
     do {
-      accumulate(vld1q_u16(words), vld1q_u16(words + 8));
+      const uint16x8x2_t block = vld1q_u16_x2(words);
+      accumulate(block.val[0], block.val[1]);
       words += 16;
       char_count -= 16;
     } while (char_count >= 16);
@@ -219,7 +220,8 @@ int32_t ComputeUtf16Hash(const MemoryType* chars, size_t char_count) {
   using UnsignedMemoryType = std::make_unsigned_t<MemoryType>;
 #if defined(__aarch64__) || defined(__SSE2__)
 #if defined(__aarch64__)
-  constexpr size_t kSimdThreshold = 64;
+  // Three compressed blocks amortize the reduction. Keep short UTF-16 names scalar.
+  constexpr size_t kSimdThreshold = sizeof(MemoryType) == 1 ? 48 : 64;
 #else
   constexpr size_t kSimdThreshold = 8;
 #endif
