@@ -295,6 +295,13 @@ void InstructionCodeGeneratorARM64Neon::VisitVecCnv(HVecCnv* instruction) {
   if (from == DataType::Type::kInt32 && to == DataType::Type::kFloat32) {
     DCHECK_EQ(4u, instruction->GetVectorLength());
     __ Scvtf(dst.V4S(), src.V4S());
+  } else if (from == DataType::Type::kInt8 && to == DataType::Type::kInt32) {
+    DCHECK_EQ(4u, instruction->GetVectorLength());
+    __ Sxtl(dst.V8H(), src.V8B());
+    __ Sxtl(dst.V4S(), dst.V4H());
+  } else if (from == DataType::Type::kUint16 && to == DataType::Type::kInt32) {
+    DCHECK_EQ(4u, instruction->GetVectorLength());
+    __ Uxtl(dst.V4S(), src.V4H());
   } else {
     LOG(FATAL) << "Unsupported SIMD type: " << instruction->GetPackedType();
   }
@@ -1476,6 +1483,16 @@ void InstructionCodeGeneratorARM64Neon::VisitVecLoad(HVecLoad* instruction) {
   VRegister reg = VRegisterFrom(locations->Out());
   UseScratchRegisterScope temps(GetVIXLAssembler());
   Register scratch;
+
+  // Widening loads consume four array elements, which can occupy less than a full register.
+  if (instruction->GetVectorLength() == 4u && !instruction->IsStringCharAt()) {
+    DataType::Type type = instruction->GetPackedType();
+    if (type == DataType::Type::kInt8 || type == DataType::Type::kUint16) {
+      __ Ldr(type == DataType::Type::kInt8 ? reg.S() : reg.D(),
+             VecNEONAddress(instruction, &temps, size, /*is_string_char_at*/ false, &scratch));
+      return;
+    }
+  }
 
   switch (instruction->GetPackedType()) {
     case DataType::Type::kInt16:  // (short) s.charAt(.) can yield HVecLoad/Int16/StringCharAt.

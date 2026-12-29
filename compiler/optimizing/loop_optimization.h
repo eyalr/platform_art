@@ -109,6 +109,7 @@ class HLoopOptimization : public HOptimization {
     kNoWideSAD       = 1 << 12,  // no sum of absolute differences (SAD) with operand widening
     kNoDotProd       = 1 << 13,  // no dot product
     kNoIfCond        = 1 << 14,  // no if condition conversion
+    kAllowWideningLoad = 1 << 15,  // allow byte and char loads widened to int32
   };
 
   /*
@@ -413,7 +414,8 @@ class HLoopOptimization : public HOptimization {
                       HInstruction* opa,
                       HInstruction* opb,
                       HInstruction* offset,
-                      DataType::Type type);
+                      DataType::Type type,
+                      bool widen_to_int = false);
   void GenerateVecReductionPhi(HPhi* phi);
   void GenerateVecReductionPhiInputs(HPhi* phi, HInstruction* reduction);
   HInstruction* ReduceAndExtractIfNeeded(HInstruction* instruction);

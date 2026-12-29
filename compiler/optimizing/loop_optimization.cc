@@ -1227,6 +1227,10 @@ bool HLoopOptimization::CanVectorizeDataFlow(LoopNode* node,
         }
       }
     }
+    // A partial-vector access does not maintain full SIMD alignment across iterations.
+    if (DataType::Size(i->type) * vector_length_ < desired_alignment) {
+      continue;
+    }
     // Update information for finding suitable alignment strategy:
     // (1) update votes for static loop peeling,
     // (2) update suitable candidate for dynamic loop peeling.
@@ -1706,6 +1710,13 @@ void HLoopOptimization::GenerateNewLoopBodyOnce(LoopNode* node,
     for (HInstructionIterator it(cur_block->GetInstructions()); !it.Done(); it.Advance()) {
       auto i = vector_map_->find(it.Current());
       if (i != vector_map_->end() && !i->second->IsInBlock()) {
+        // A widening array load has a vector load and a conversion at the original load's
+        // position. Insert the load before its conversion.
+        if (it.Current()->IsArrayGet() && i->second->IsVecCnv()) {
+          HInstruction* load = i->second->InputAt(0);
+          DCHECK(load->IsVecLoad());
+          Insert(vector_body_, load);
+        }
         Insert(vector_body_, i->second);
         // Deal with instructions that need an environment, such as the scalar intrinsics.
         if (i->second->NeedsEnvironment()) {
@@ -1835,22 +1846,29 @@ bool HLoopOptimization::VectorizeUse(LoopNode* node,
     if (is_string_char_at && (HasVectorRestrictions(restrictions, kNoStringCharAt))) {
       return false;
     }
+    DataType::Type load_type = instruction->GetType();
+    bool widen = HasVectorRestrictions(restrictions, kAllowWideningLoad) &&
+                 !is_string_char_at &&
+                 type == DataType::Type::kInt32 &&
+                 (load_type == DataType::Type::kInt8 || load_type == DataType::Type::kUint16);
+    DataType::Type memory_type = widen ? load_type : type;
     // Accept a right-hand-side array base[index] for
-    // (1) matching vector type (exact match or signed/unsigned integral type of the same size),
+    // (1) matching vector type (same width, or a supported widening),
     // (2) loop-invariant base,
     // (3) unit stride index,
     // (4) vectorizable right-hand-side value.
     HInstruction* base = instruction->InputAt(0);
     HInstruction* index = instruction->InputAt(1);
     HInstruction* offset = nullptr;
-    if (HVecOperation::ToSignedType(type) == HVecOperation::ToSignedType(instruction->GetType()) &&
+    if (HVecOperation::ToSignedType(memory_type) == HVecOperation::ToSignedType(load_type) &&
         node->loop_info->IsDefinedOutOfTheLoop(base) &&
         induction_range_.IsUnitStride(instruction->GetBlock(), index, graph_, &offset)) {
       if (generate_code) {
         GenerateVecSub(index, offset);
-        GenerateVecMem(instruction, vector_map_->Get(index), nullptr, offset, type);
+        GenerateVecMem(instruction, vector_map_->Get(index), nullptr, offset, memory_type, widen);
       } else {
-        vector_refs_->insert(ArrayReference(base, offset, type, /*lhs*/ false, is_string_char_at));
+        vector_refs_->insert(
+            ArrayReference(base, offset, memory_type, /*lhs*/ false, is_string_char_at));
       }
       return true;
     }
@@ -1915,7 +1933,7 @@ bool HLoopOptimization::VectorizeUse(LoopNode* node,
 #ifdef ART_ENABLE_CODEGEN_arm64
   } else if (instruction->IsCondition()) {
     // A materialized integer comparison, such as the input to a count reduction.
-    // Keep the comparison at its original width and produce integer 0/1 lanes.
+    // Preserve Java's int comparison semantics, including promotion of byte and char.
     if (compiler_options_->GetInstructionSet() != InstructionSet::kArm64 ||
         IsInPredicatedVectorizationMode() ||
         type != DataType::Type::kInt32) {
@@ -1924,8 +1942,15 @@ bool HLoopOptimization::VectorizeUse(LoopNode* node,
     HCondition* condition = instruction->AsCondition();
     HInstruction* left = condition->InputAt(0);
     HInstruction* right = condition->InputAt(1);
-    if (left->GetType() != type ||
-        right->GetType() != type ||
+    auto is_supported_operand = [](HInstruction* operand) {
+      DataType::Type operand_type = operand->GetType();
+      return operand_type == DataType::Type::kInt32 ||
+             operand_type == DataType::Type::kInt8 ||
+             operand_type == DataType::Type::kUint16;
+    };
+    restrictions |= kAllowWideningLoad;
+    if (!is_supported_operand(left) ||
+        !is_supported_operand(right) ||
         !VectorizeUse(node, left, generate_code, type, restrictions) ||
         !VectorizeUse(node, right, generate_code, type, restrictions)) {
       return false;
@@ -2279,7 +2304,8 @@ void HLoopOptimization::GenerateVecMem(HInstruction* org,
                                        HInstruction* opa,
                                        HInstruction* opb,
                                        HInstruction* offset,
-                                       DataType::Type type) {
+                                       DataType::Type type,
+                                       bool widen_to_int) {
   uint32_t dex_pc = org->GetDexPc();
   HInstruction* vector = nullptr;
   if (synthesis_mode_ == LoopSynthesisMode::kVector) {
@@ -2300,8 +2326,12 @@ void HLoopOptimization::GenerateVecMem(HInstruction* org,
                                                 is_string_char_at,
                                                 dex_pc);
     }
-    // Known (forced/adjusted/original) alignment?
-    if (vector_dynamic_peeling_candidate_ != nullptr) {
+    if (widen_to_int) {
+      // Keep the load's natural alignment: it advances by less than a full SIMD register.
+      DCHECK(vector->IsVecLoad());
+      vector = new (global_allocator_) HVecCnv(
+          global_allocator_, vector, DataType::Type::kInt32, vector_length_, dex_pc);
+    } else if (vector_dynamic_peeling_candidate_ != nullptr) {
       if (vector_dynamic_peeling_candidate_->offset == offset &&  // TODO: diffs too?
           DataType::Size(vector_dynamic_peeling_candidate_->type) == DataType::Size(type) &&
           vector_dynamic_peeling_candidate_->is_string_char_at == is_string_char_at) {
