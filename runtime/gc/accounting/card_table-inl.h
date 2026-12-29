@@ -94,6 +94,22 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
         if (UNLIKELY(word_cur >= word_end)) {
           goto exit_for;
         }
+        if (*word_cur != 0) {
+          break;
+        }
+        ++word_cur;
+        // After two clean words, skip whole groups of clean cards. Stop at the
+        // first nonempty group and let the ordinary loop reload each word
+        // in order, since the visitors can change subsequent cards.
+        constexpr int kWords = 8;
+        while (word_end - word_cur >= kWords &&
+               (word_cur[0] | word_cur[1] | word_cur[2] | word_cur[3] |
+                word_cur[4] | word_cur[5] | word_cur[6] | word_cur[7]) == 0) {
+          word_cur += kWords;
+        }
+        if (UNLIKELY(word_cur >= word_end)) {
+          goto exit_for;
+        }
       }
 
       // Find the first dirty card.
