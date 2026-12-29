@@ -2869,22 +2869,33 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
 
   // If both elements exist, compare indices two and three with a single
   // conditional branch. When index two matches, preserve Z for the branch.
-  __ Cmp(length, kProbed);
+  const Register third_value = is_byte ? scratch.W() : remaining;
+  if (is_byte) {
+    // Keep the remaining byte count available after comparing the next pair.
+    __ Subs(remaining, length, kProbed);
+  } else {
+    __ Cmp(length, kProbed);
+  }
   __ B(lt, &less_than_four);
   if (is_byte) {
-    __ Ldrsb(remaining, MemOperand(obj, offset + 2 * element_size));
+    __ Ldrsb(third_value, MemOperand(obj, offset + 2 * element_size));
     __ Ldrsb(out, MemOperand(obj, offset + 3 * element_size));
   } else {
-    __ Ldrh(remaining, MemOperand(obj, offset + 2 * element_size));
+    __ Ldrh(third_value, MemOperand(obj, offset + 2 * element_size));
     __ Ldrh(out, MemOperand(obj, offset + 3 * element_size));
   }
-  __ Cmp(remaining, needle);
+  __ Cmp(third_value, needle);
   __ Ccmp(out, needle, ZFlag, ne);
   __ B(eq, &pair_hit);
+  if (is_byte) {
+    __ Cbz(remaining, &search_miss);
+  }
   __ Cmp(length, lanes);
   __ B(ge, &vector);
-  __ Subs(remaining, length, kProbed);
-  __ B(eq, &search_miss);
+  if (!is_byte) {
+    __ Subs(remaining, length, kProbed);
+    __ B(eq, &search_miss);
+  }
   __ Add(scratch, obj, offset + kProbed * element_size);
   __ B(&tail_loop);
 
@@ -2969,7 +2980,7 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
 
   __ Bind(&pair_hit);
   // Prefer index two if both elements match.
-  __ Cmp(remaining, needle);
+  __ Cmp(third_value, needle);
   __ Mov(out, 2);
   __ Cinc(out, out, ne);
   __ B(&done);
