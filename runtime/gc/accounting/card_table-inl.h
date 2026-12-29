@@ -112,6 +112,31 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
         }
       }
 
+#if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
+      // Compare unsigned ages in the same word snapshot as the scalar scan.
+      // Keep one bit per qualifying card and visit them in address order.
+      const uintptr_t start_word = *word_cur;
+      using Cards = uint8_t __attribute__((vector_size(sizeof(uintptr_t))));
+      Cards values;
+      __builtin_memcpy(&values, &start_word, sizeof(values));
+      const auto selected = values >= minimum_age;
+      uintptr_t mask;
+      __builtin_memcpy(&mask, &selected, sizeof(mask));
+      constexpr uintptr_t kHighBits = (UINTPTR_MAX / 0xffu) * 0x80u;
+      mask &= kHighBits;
+      while (mask != 0) {
+        const size_t i = CTZ(mask) / kBitsPerByte;
+        auto* card = reinterpret_cast<uint8_t*>(word_cur) + i;
+        const uint8_t cur_val = static_cast<uint8_t>(start_word >> (i * kBitsPerByte));
+        DCHECK(*card == cur_val || *card == kCardDirty)
+            << "card " << static_cast<size_t>(*card) << " intptr_t " << cur_val;
+        uintptr_t start = reinterpret_cast<uintptr_t>(AddrFromCard(card));
+        bitmap->VisitMarkedRange(start, start + kCardSize, visitor);
+        mod_visitor(card, cur_val);
+        ++cards_scanned;
+        mask &= mask - 1;
+      }
+#else
       // Find the first dirty card.
       uintptr_t start_word = *word_cur;
       uintptr_t start =
@@ -131,6 +156,7 @@ inline size_t CardTable::Scan(ContinuousSpaceBitmap* bitmap,
         start_word >>= 8;
         start += kCardSize;
       }
+#endif
     }
     exit_for:
 

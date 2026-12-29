@@ -17,6 +17,7 @@
 #include "card_table-inl.h"
 
 #include <string>
+#include <vector>
 
 #include "base/atomic.h"
 #include "base/common_art_test.h"
@@ -25,6 +26,7 @@
 #include "mirror/class-inl.h"
 #include "mirror/string-inl.h"  // Strings are easiest to allocate
 #include "scoped_thread_state_change-inl.h"
+#include "space_bitmap-inl.h"
 #include "thread_pool.h"
 
 namespace art HIDDEN {
@@ -145,7 +147,47 @@ TEST_F(CardTableTest, TestModifyCardsAtomic) {
   }
 }
 
-// TODO: Add test for CardTable::Scan.
+TEST_F(CardTableTest, ScanCardAgesInOrder) {
+  CommonSetup();
+  auto bitmap = ContinuousSpaceBitmap::Create("test", HeapBegin(), HeapLimit() - HeapBegin());
+  constexpr size_t kCount = 256;
+  auto address = [&](size_t i) { return HeapBegin() + i * CardTable::kCardSize; };
+  for (size_t i = 0; i < kCount; ++i) {
+    bitmap.Set(reinterpret_cast<mirror::Object*>(address(i)));
+  }
+
+  for (uint8_t age : {1, 110, 111, 112, 127, 128, 255}) {
+    for (size_t offset = 0; offset < sizeof(uintptr_t); ++offset) {
+      std::vector<size_t> expected;
+      std::vector<size_t> visited;
+      std::vector<size_t> modified;
+      for (size_t i = 0; i < kCount; ++i) {
+        uint8_t value = static_cast<uint8_t>(i * 197u);
+        *card_table_->CardFromAddr(address(i)) = value;
+        if (i >= offset && i < kCount - offset && value >= age) {
+          expected.push_back(i);
+        }
+      }
+      auto visit = [&](mirror::Object* obj) {
+        visited.push_back((reinterpret_cast<uint8_t*>(obj) - HeapBegin()) / CardTable::kCardSize);
+      };
+      auto modify = [&](uint8_t* card, uint8_t value) {
+        EXPECT_EQ(value, *card);
+        modified.push_back(card - card_table_->CardFromAddr(HeapBegin()));
+        *card = CardTable::kCardClean;
+      };
+      // This fixture owns both tables exclusively and runs without a mutator.
+      auto scan = [&]() NO_THREAD_SAFETY_ANALYSIS {
+        return card_table_->Scan<false>(
+            &bitmap, address(offset), address(kCount - offset), visit, modify, age);
+      };
+      EXPECT_EQ(expected.size(), scan());
+      EXPECT_EQ(expected, visited);
+      EXPECT_EQ(expected, modified);
+    }
+  }
+}
+
 }  // namespace accounting
 }  // namespace gc
 }  // namespace art
