@@ -2041,6 +2041,7 @@ void IntrinsicLocationsBuilderARM64::VisitStringCompareTo(HInvoke* invoke) {
   // Need temporary registers for String compression's feature.
   if (mirror::kUseStringCompression) {
     locations->AddTemp(Location::RequiresRegister());
+    locations->AddTemp(Location::RequiresFpuRegister());
   }
   locations->SetOut(Location::RequiresRegister(), Location::kOutputOverlap);
 }
@@ -2217,6 +2218,38 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
 
     vixl::aarch64::Label different_compression_loop;
     vixl::aarch64::Label different_compression_diff;
+    vixl::aarch64::Label mixed_vector_loop;
+    vixl::aarch64::Label mixed_vector_diff;
+
+    // Keep first-character mismatches on the shortest path.
+    __ Ldrb(temp4, MemOperand(temp1.X(), c_char_size, PostIndex));
+    __ Ldrh(temp3, MemOperand(temp2.X(), char_size, PostIndex));
+    __ Subs(temp4, temp4, Operand(temp3));
+    __ B(&different_compression_diff, ne);
+    __ Subs(temp0, temp0, 2);
+    __ B(&end, ls);
+
+    constexpr int32_t kMixedLanes = 8;
+    // temp0 encodes twice the remaining count minus the lhs compression flag.
+    // Both flag values have at least kMixedLanes when temp0 is at least 15.
+    __ Cmp(temp0, 2 * kMixedLanes - 1);
+    __ B(&different_compression_loop, lo);
+
+    VRegister compressed = DRegisterFrom(locations->GetTemp(4));
+    VRegister uncompressed = scratch_scope.AcquireVRegisterOfSize(kQRegSize);
+    __ Bind(&mixed_vector_loop);
+    __ Ldr(compressed.D(), MemOperand(temp1.X(), kMixedLanes * c_char_size, PostIndex));
+    __ Ldr(uncompressed.Q(), MemOperand(temp2.X(), kMixedLanes * char_size, PostIndex));
+    __ Uxtl(compressed.V8H(), compressed.V8B());
+    __ Cmeq(compressed.V8H(), compressed.V8H(), uncompressed.V8H());
+    __ Xtn(compressed.V8B(), compressed.V8H());
+    __ Fmov(temp4.X(), compressed.D());
+    __ Cmn(temp4.X(), 1);
+    __ B(&mixed_vector_diff, ne);
+    __ Subs(temp0, temp0, 2 * kMixedLanes);
+    __ B(&end, ls);
+    __ Cmp(temp0, 2 * kMixedLanes - 1);
+    __ B(&mixed_vector_loop, hs);
 
     __ Bind(&different_compression_loop);
     __ Ldrb(temp4, MemOperand(temp1.X(), c_char_size, PostIndex));
@@ -2226,6 +2259,17 @@ void IntrinsicCodeGeneratorARM64::VisitStringCompareTo(HInvoke* invoke) {
     __ Subs(temp0, temp0, 2);
     __ B(&different_compression_loop, hi);
     __ B(&end);
+
+    __ Bind(&mixed_vector_diff);
+    // Each unequal character contributes a zero byte to the equality mask.
+    __ Mvn(temp4.X(), temp4.X());
+    __ Rbit(temp4.X(), temp4.X());
+    __ Clz(temp4.X(), temp4.X());
+    __ Lsr(temp4.X(), temp4.X(), 3u);
+    __ Sub(temp4.X(), temp4.X(), kMixedLanes);  // Index relative to the advanced pointers.
+    __ Ldrh(temp3, MemOperand(temp2.X(), temp4.X(), LSL, 1));
+    __ Ldrb(temp4, MemOperand(temp1.X(), temp4.X()));
+    __ Sub(temp4, temp4, Operand(temp3));
 
     // Calculate the difference.
     __ Bind(&different_compression_diff);

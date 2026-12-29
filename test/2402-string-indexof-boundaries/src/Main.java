@@ -19,7 +19,37 @@ public class Main {
     return text.indexOf(needle, start);
   }
 
+  private static int $noinline$compare(String lhs, String rhs) {
+    return lhs.compareTo(rhs);
+  }
+
+  private static void checkComparison(String ascii, String wide, int expected) {
+    if ($noinline$compare(ascii, wide) != expected ||
+        $noinline$compare(wide, ascii) != -expected) {
+      throw new AssertionError("mixed compare, length=" + ascii.length()
+          + " wide length=" + wide.length() + " expected=" + expected);
+    }
+  }
+
+  private static void testMixedComparison() {
+    for (int length = 0; length <= 65; ++length) {
+      char[] data = new char[length];
+      java.util.Arrays.fill(data, 'a');
+      String ascii = new String(data);
+      checkComparison(ascii, ascii + '\u4e00', -1);
+      for (int i = 0; i < length; ++i) {
+        for (char ch : new char[] {0, 'b', '\u4e00', '\ud800', '\uffff'}) {
+          data[i] = ch;
+          // The suffix forces wide storage even when the first mismatch is ASCII.
+          checkComparison(ascii, new String(data) + '\u4e00', 'a' - ch);
+          data[i] = 'a';
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) {
+    testMixedComparison();
     for (char fill : new char[] {'a', '\u4e00'}) {
       for (int length = 0; length <= 65; ++length) {
         char[] data = new char[length];
