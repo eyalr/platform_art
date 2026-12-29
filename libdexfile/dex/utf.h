@@ -146,7 +146,7 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
 #else
   constexpr uint32_t k31_3 = k31_2 * 31u;
   constexpr uint32_t k31_16 = k31_8 * k31_8;
-  const uint32x4_t weights = {k31_3, k31_2, 31u, 1u};
+  constexpr uint32_t kWeights[] = {k31_3, k31_2, 31u, 1u};
 
   // Keep four independent chains, one lane per position in a 16-unit block.
   uint32x4_t first = vdupq_n_u32(0);
@@ -176,7 +176,7 @@ NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
   first = vmlaq_n_u32(third, first, k31_8);
   second = vmlaq_n_u32(fourth, second, k31_8);
   const uint32x4_t folded = vmlaq_n_u32(second, first, k31_4);
-  uint32_t hash = vaddvq_u32(vmulq_u32(folded, weights));
+  uint32_t hash = vaddvq_u32(vmulq_u32(folded, vld1q_u32(kWeights)));
 #endif
   while (char_count--) {
     hash = hash * 31u + *chars++;
