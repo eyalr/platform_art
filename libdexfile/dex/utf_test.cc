@@ -380,6 +380,27 @@ TEST_F(UtfTest, ExhaustiveBidirectionalCodePointCheck) {
   }
 }
 
+TEST_F(UtfTest, HashAcrossBlockBoundaries) {
+  uint16_t wide[131];
+  uint8_t bytes[131];
+  for (size_t i = 0; i < 131; ++i) {
+    wide[i] = static_cast<uint16_t>(i * 3571u);
+    bytes[i] = static_cast<uint8_t>(i * 197u);
+  }
+  for (size_t offset = 0; offset < 3; ++offset) {
+    uint32_t wide_hash = 0;
+    uint32_t byte_hash = 0;
+    for (size_t n = 0; n <= 128; ++n) {
+      EXPECT_EQ(static_cast<int32_t>(wide_hash), ComputeUtf16Hash(wide + offset, n));
+      EXPECT_EQ(static_cast<int32_t>(byte_hash), ComputeUtf16Hash(bytes + offset, n));
+      EXPECT_EQ(static_cast<int32_t>(byte_hash),
+                ComputeUtf16Hash(reinterpret_cast<const char*>(bytes + offset), n));
+      wide_hash = wide_hash * 31u + wide[offset + n];
+      byte_hash = byte_hash * 31u + bytes[offset + n];
+    }
+  }
+}
+
 TEST_F(UtfTest, NonAscii) {
   const char kNonAsciiCharacter = '\x80';
   const char input[] = { kNonAsciiCharacter, '\0' };

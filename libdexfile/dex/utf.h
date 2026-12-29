@@ -93,6 +93,45 @@ size_t CountModifiedUtf8BytesInUtf16(const uint16_t* chars, size_t char_count);
 void ConvertUtf16ToModifiedUtf8(char* utf8_out, size_t byte_count,
                                 const uint16_t* utf16_in, size_t char_count);
 
+#if defined(__aarch64__) || defined(__SSE2__)
+namespace detail {
+
+template <typename Char>
+NO_INLINE int32_t ComputeUtf16HashSimd(const Char* chars, size_t char_count) {
+  typedef Char CharVector __attribute__((vector_size(4 * sizeof(Char))));
+  using HashVector = uint32_t __attribute__((vector_size(16)));
+  constexpr uint32_t k31_2 = 31u * 31u;
+  constexpr uint32_t k31_3 = k31_2 * 31u;
+  constexpr uint32_t k31_4 = k31_3 * 31u;
+  constexpr uint32_t k31_8 = k31_4 * k31_4;
+  constexpr HashVector kWeights = {k31_3, k31_2, 31u, 1u};
+
+  // Each lane accumulates the characters at one position in an eight-character block.
+  HashVector first = {};
+  HashVector second = {};
+  do {
+    CharVector first_chars;
+    CharVector second_chars;
+    __builtin_memcpy(&first_chars, chars, sizeof(first_chars));
+    __builtin_memcpy(&second_chars, chars + 4, sizeof(second_chars));
+    first = first * k31_8 + __builtin_convertvector(first_chars, HashVector);
+    second = second * k31_8 + __builtin_convertvector(second_chars, HashVector);
+    chars += 8;
+    char_count -= 8;
+  } while (char_count >= 8);
+
+  // Combine the lanes in Java's polynomial order. Unsigned arithmetic wraps modulo 2^32.
+  HashVector weighted = (first * k31_4 + second) * kWeights;
+  uint32_t hash = weighted[0] + weighted[1] + weighted[2] + weighted[3];
+  while (char_count--) {
+    hash = hash * 31u + *chars++;
+  }
+  return static_cast<int32_t>(hash);
+}
+
+}  // namespace detail
+#endif
+
 /*
  * The java.lang.String hashCode() algorithm.
  */
@@ -102,6 +141,17 @@ int32_t ComputeUtf16Hash(const MemoryType* chars, size_t char_count) {
                 std::is_same_v<MemoryType, uint8_t> ||
                 std::is_same_v<MemoryType, uint16_t>);
   using UnsignedMemoryType = std::make_unsigned_t<MemoryType>;
+#if defined(__aarch64__) || defined(__SSE2__)
+#if defined(__aarch64__)
+  constexpr size_t kSimdThreshold = 64;
+#else
+  constexpr size_t kSimdThreshold = 16;
+#endif
+  if (char_count >= kSimdThreshold) {
+    return detail::ComputeUtf16HashSimd(
+        reinterpret_cast<const UnsignedMemoryType*>(chars), char_count);
+  }
+#endif
   uint32_t hash = 0;
   while (char_count--) {
     hash = hash * 31 + static_cast<UnsignedMemoryType>(*chars++);
