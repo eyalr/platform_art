@@ -150,6 +150,21 @@ ALWAYS_INLINE int32_t FindFirstIndex(const T* chars, intptr_t start, intptr_t co
   const intptr_t final = count - kLanes;
   if (start <= final) {
     const auto needle = SplatCharacter(static_cast<T>(ch));
+#if defined(__AARCH64EL__)
+    // Share the NEON lane extraction between regular and overlapping loads.
+    uint64_t mask = 0;
+    for (; start < final; start += kLanes) {
+      mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
+      if (mask != 0) {
+        break;
+      }
+    }
+    if (mask == 0) {
+      start = final;
+      mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
+    }
+    return mask != 0 ? start + FirstMatchingLane<T>(mask) : -1;
+#else
     for (; start < final; start += kLanes) {
       const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
       if (mask != 0) {
@@ -159,6 +174,7 @@ ALWAYS_INLINE int32_t FindFirstIndex(const T* chars, intptr_t start, intptr_t co
     // Overlap the preceding block to keep the final load inside the string.
     const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + final), needle);
     return mask != 0 ? final + FirstMatchingLane<T>(mask) : -1;
+#endif
   }
 #endif
   start += 2;
