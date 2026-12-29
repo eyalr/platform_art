@@ -524,9 +524,10 @@ TEST_F(ObjectTest, StringCompareTo) {
 
 TEST_F(ObjectTest, StringLastIndexOf) {
   ScopedObjectAccess soa(Thread::Current());
-  uint16_t data[33];
+  // Cover the short prefix both alone and before one or two full SIMD blocks.
+  uint16_t data[39];
   for (uint16_t fill : {0x61, 0x4e00}) {
-    for (int32_t length = 0; length <= 33; ++length) {
+    for (int32_t length = 0; length <= 39; ++length) {
       for (int32_t hit = -1; hit < length; ++hit) {
         for (int32_t i = 0; i < length; ++i) {
           data[i] = (i == hit || i == hit - 3) ? '/' : fill;
@@ -535,6 +536,8 @@ TEST_F(ObjectTest, StringLastIndexOf) {
         Handle<String> text(hs.NewHandle(String::AllocFromUtf16(soa.Self(), length, data)));
         ASSERT_NE(text.Get(), nullptr);
         EXPECT_EQ(hit, text->LastIndexOf('/'));
+        // Inactive lanes of a short load must not match a zero needle.
+        EXPECT_EQ(-1, text->LastIndexOf(0));
         EXPECT_EQ(-1, text->LastIndexOf(0x012f));
         EXPECT_EQ(-1, text->LastIndexOf(0x1002f));
         EXPECT_EQ(-1, text->LastIndexOf(-1));

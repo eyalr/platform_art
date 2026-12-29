@@ -136,7 +136,7 @@ int32_t LastMatchingLane(Mask mask) {
 #endif
 
 template <typename T>
-int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
+ALWAYS_INLINE int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
   intptr_t last = count - 1;
   if (last == 0) {
     return chars[0] == ch ? 0 : -1;
@@ -147,7 +147,7 @@ int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
 #if defined(__AARCH64EL__) || defined(__SSE2__)
   constexpr int32_t kLanes = 16 / sizeof(T);
   constexpr int32_t kHalfLanes = kLanes / 2;
-  if (count >= kHalfLanes) {
+  if (count >= 4) {
     if (chars[count - 2] == ch) {
       return count - 2;
     }
@@ -172,6 +172,31 @@ int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
       }
       const int32_t lane = LastMatchingLane<T>(mask);
       return lane < kHalfLanes ? lane : count - kLanes + lane;
+    }
+    if constexpr (sizeof(T) == 1) {
+      if (count >= 4) {
+        // Pack the first and last four bytes, which may overlap. The upper
+        // four lanes always correspond to the later positions.
+        uint8_t bytes[8];
+        __builtin_memcpy(bytes, chars, 4);
+        __builtin_memcpy(bytes + 4, chars + count - 4, 4);
+#if defined(__AARCH64EL__)
+        const auto matches = vceq_u8(vld1_u8(bytes), vget_low_u8(needle));
+        const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(matches), 0);
+#else
+        const auto block = _mm_loadl_epi64(reinterpret_cast<const __m128i_u*>(bytes));
+        const uint32_t mask = CharacterMatchMask<T>(block, needle) & 0xffu;
+#endif
+        if (mask == 0) {
+          return -1;
+        }
+#if defined(__AARCH64EL__)
+        const int32_t lane = (63 - __builtin_clzll(mask)) / 8;
+#else
+        const int32_t lane = LastMatchingLane<T>(mask);
+#endif
+        return lane < 4 ? lane : count - 8 + lane;
+      }
     }
     last = count;
   }
