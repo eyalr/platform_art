@@ -2913,8 +2913,8 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
   __ B(&search_miss);
 
   __ Bind(&dispatch);
-  __ Sub(scratch.W(), length, index);
-  __ Cmp(scratch.W(), lanes);
+  __ Sub(remaining, length, index);
+  __ Cmp(remaining, lanes);
   __ B(lt, &tail);
 
   __ Bind(&vector);
@@ -2954,7 +2954,6 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
 
   __ Bind(&tail);
   // Consume the last partial chunk in a bounded scalar loop.
-  __ Mov(remaining, scratch.W());
   __ Add(scratch, obj, offset);
   __ Add(scratch, scratch, Operand(index, UXTW, shift));
   __ Bind(&tail_loop);
@@ -2979,10 +2978,10 @@ void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
   __ B(&done);
 
   __ Bind(&pair_hit);
-  // Prefer index two if both elements match.
-  __ Cmp(third_value, needle);
+  // The synthetic Z flag for index two leaves C clear. A real equality
+  // from comparing index three sets C.
   __ Mov(out, 2);
-  __ Cinc(out, out, ne);
+  __ Cinc(out, out, hs);
   __ B(&done);
 
   __ Bind(&third_hit);
