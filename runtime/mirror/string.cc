@@ -16,6 +16,8 @@
 
 #include "string-alloc-inl.h"
 
+#include <algorithm>
+
 #if defined(__AARCH64EL__)
 #include <arm_neon.h>
 #elif defined(__SSE2__)
@@ -128,7 +130,72 @@ int32_t LastMatchingLane(Mask mask) {
   return (31 - __builtin_clz(mask)) / kMaskBitsPerLane;
 #endif
 }
+
+template <typename T>
+auto LoadComparisonOperand(const uint8_t* chars) {
+  if constexpr (sizeof(T) == 1) {
+    return LoadCharacters(chars);
+  } else {
+#if defined(__AARCH64EL__)
+    return vmovl_u8(vld1_u8(chars));
+#else
+    return _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i_u*>(chars)),
+                            _mm_setzero_si128());
 #endif
+  }
+}
+
+template <typename T>
+NO_INLINE int32_t CompareCompressedVectors(const uint8_t* lhs, const T* rhs, int32_t count) {
+  constexpr int32_t kLanes = 16 / sizeof(T);
+  const int32_t last = count - kLanes;
+  for (int32_t i = 0;; i = std::min(i + kLanes, last)) {
+    const auto equal =
+        CharacterMatchMask<T>(LoadComparisonOperand<T>(lhs + i), LoadCharacters(rhs + i));
+#if defined(__AARCH64EL__)
+    const auto mismatch = ~equal;
+#else
+    const auto mismatch = equal ^ 0xffffu;
+#endif
+    if (mismatch != 0) {
+      i += FirstMatchingLane<T>(mismatch);
+      return static_cast<int32_t>(lhs[i]) - static_cast<int32_t>(rhs[i]);
+    }
+    if (i == last) {
+      return 0;
+    }
+    // The final vector can overlap the already-equal prefix.
+  }
+}
+#endif
+
+// Return the exact difference at the first differing code unit.
+template <typename T>
+ALWAYS_INLINE int32_t CompareCompressed(const uint8_t* lhs, const T* rhs, int32_t count) {
+  if (count == 0) {
+    return 0;
+  }
+  int32_t diff = static_cast<int32_t>(lhs[0]) - static_cast<int32_t>(rhs[0]);
+  if (diff != 0 || count == 1) {
+    return diff;
+  }
+  diff = static_cast<int32_t>(lhs[1]) - static_cast<int32_t>(rhs[1]);
+  if (diff != 0) {
+    return diff;
+  }
+#if defined(__AARCH64EL__) || defined(__SSE2__)
+  if (count >= static_cast<int32_t>(16 / sizeof(T))) {
+    return CompareCompressedVectors(lhs, rhs, count);
+  }
+#endif
+  for (int32_t i = 2; i < count; ++i) {
+    diff = static_cast<int32_t>(lhs[i]) - static_cast<int32_t>(rhs[i]);
+    if (diff != 0) {
+      return diff;
+    }
+  }
+  return 0;
+}
 
 template <typename T>
 ALWAYS_INLINE int32_t FindFirstIndex(const T* chars, intptr_t start, intptr_t count, int32_t ch) {
@@ -566,25 +633,21 @@ int32_t String::CompareTo(ObjPtr<String> rhs) {
   int32_t rhs_count = rhs->GetLength();
   int32_t count_diff = lhs_count - rhs_count;
   int32_t min_count = (count_diff < 0) ? lhs_count : rhs_count;
-  if (lhs->IsCompressed() && rhs->IsCompressed()) {
-    const uint8_t* lhs_chars = lhs->GetValueCompressed();
-    const uint8_t* rhs_chars = rhs->GetValueCompressed();
-    for (int32_t i = 0; i < min_count; ++i) {
-      int32_t char_diff = static_cast<int32_t>(lhs_chars[i]) - static_cast<int32_t>(rhs_chars[i]);
-      if (char_diff != 0) {
-        return char_diff;
-      }
+  const bool lhs_compressed = lhs->IsCompressed();
+  const bool rhs_compressed = rhs->IsCompressed();
+  if (lhs_compressed && rhs_compressed) {
+    int32_t char_diff =
+        CompareCompressed(lhs->GetValueCompressed(), rhs->GetValueCompressed(), min_count);
+    if (char_diff != 0) {
+      return char_diff;
     }
-  } else if (lhs->IsCompressed() || rhs->IsCompressed()) {
+  } else if (lhs_compressed || rhs_compressed) {
     const uint8_t* compressed_chars =
-        lhs->IsCompressed() ? lhs->GetValueCompressed() : rhs->GetValueCompressed();
-    const uint16_t* uncompressed_chars = lhs->IsCompressed() ? rhs->GetValue() : lhs->GetValue();
-    for (int32_t i = 0; i < min_count; ++i) {
-      int32_t char_diff =
-          static_cast<int32_t>(compressed_chars[i]) - static_cast<int32_t>(uncompressed_chars[i]);
-      if (char_diff != 0) {
-        return lhs->IsCompressed() ? char_diff : -char_diff;
-      }
+        lhs_compressed ? lhs->GetValueCompressed() : rhs->GetValueCompressed();
+    const uint16_t* uncompressed_chars = lhs_compressed ? rhs->GetValue() : lhs->GetValue();
+    int32_t char_diff = CompareCompressed(compressed_chars, uncompressed_chars, min_count);
+    if (char_diff != 0) {
+      return lhs_compressed ? char_diff : -char_diff;
     }
   } else {
     const uint16_t* lhs_chars = lhs->GetValue();
