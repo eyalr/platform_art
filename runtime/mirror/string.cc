@@ -136,11 +136,8 @@ int32_t LastMatchingLane(Mask mask) {
 #endif
 
 template <typename T>
-ALWAYS_INLINE int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
+ALWAYS_INLINE int32_t FindLastIndex(const T* chars, intptr_t count, int32_t ch) {
   intptr_t last = count - 1;
-  if (last == 0) {
-    return chars[0] == ch ? 0 : -1;
-  }
   if (chars[last] == ch) {
     return last;
   }
@@ -148,62 +145,61 @@ ALWAYS_INLINE int32_t FindLastIndex(const T* chars, int32_t count, int32_t ch) {
   constexpr int32_t kLanes = 16 / sizeof(T);
   constexpr int32_t kHalfLanes = kLanes / 2;
   if (count >= 4) {
-    if (chars[count - 2] == ch) {
-      return count - 2;
-    }
     if (static_cast<T>(ch) != ch) {
       return -1;
     }
     const auto needle = SplatCharacter(static_cast<T>(ch));
-    while (count >= kLanes) {
+    while (count > kLanes) {
       count -= kLanes;
       const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + count), needle);
       if (mask != 0) {
         return count + LastMatchingLane<T>(mask);
       }
     }
-    if (count >= kHalfLanes) {
-      // Two in-bounds eight-byte loads cover the remaining prefix. The
-      // high half can overlap the end of the low half.
-      const auto combined = LoadHalfBlocks(chars, chars + count - kHalfLanes);
-      const auto mask = CharacterMatchMask<T>(combined, needle);
+    if (count >= 4) {
+      // Compare the first and last in-bounds half blocks. Their ranges may
+      // overlap, and the upper half always represents the later positions.
+      auto block = needle;
+      int32_t low_offset = 0;
+      if constexpr (sizeof(T) == 1) {
+        if (count < kHalfLanes) {
+          // Repeat each four-byte load to fill its half without introducing
+          // unused lanes that could match a zero needle.
+          uint32_t first_word;
+          uint32_t last_word;
+          __builtin_memcpy(&first_word, chars, sizeof(first_word));
+          __builtin_memcpy(&last_word, chars + count - 4, sizeof(last_word));
+#if defined(__AARCH64EL__)
+          const auto low = vreinterpret_u8_u32(vdup_n_u32(first_word));
+          const auto high = vreinterpret_u8_u32(vdup_n_u32(last_word));
+          block = vcombine_u8(low, high);
+#else
+          const auto words =
+              _mm_unpacklo_epi32(_mm_cvtsi32_si128(first_word), _mm_cvtsi32_si128(last_word));
+          block = _mm_shuffle_epi32(words, _MM_SHUFFLE(1, 1, 0, 0));
+#endif
+          // The highest duplicate in the low half is four lanes later.
+          low_offset = -4;
+        } else {
+          block = LoadHalfBlocks(chars, chars + count - kHalfLanes);
+        }
+      } else {
+        block = LoadHalfBlocks(chars, chars + count - kHalfLanes);
+      }
+      const auto mask = CharacterMatchMask<T>(block, needle);
       if (mask == 0) {
         return -1;
       }
       const int32_t lane = LastMatchingLane<T>(mask);
-      return lane < kHalfLanes ? lane : count - kLanes + lane;
-    }
-    if constexpr (sizeof(T) == 1) {
-      if (count >= 4) {
-        // Pack the first and last four bytes, which may overlap. The upper
-        // four lanes always correspond to the later positions.
-        uint8_t bytes[8];
-        __builtin_memcpy(bytes, chars, 4);
-        __builtin_memcpy(bytes + 4, chars + count - 4, 4);
-#if defined(__AARCH64EL__)
-        const auto matches = vceq_u8(vld1_u8(bytes), vget_low_u8(needle));
-        const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(matches), 0);
-#else
-        const auto block = _mm_loadl_epi64(reinterpret_cast<const __m128i_u*>(bytes));
-        const uint32_t mask = CharacterMatchMask<T>(block, needle) & 0xffu;
-#endif
-        if (mask == 0) {
-          return -1;
-        }
-#if defined(__AARCH64EL__)
-        const int32_t lane = (63 - __builtin_clzll(mask)) / 8;
-#else
-        const int32_t lane = LastMatchingLane<T>(mask);
-#endif
-        return lane < 4 ? lane : count - 8 + lane;
-      }
+      return lane + (lane < kHalfLanes ? low_offset : count - kLanes);
     }
     last = count;
   }
 #endif
-  while (--last >= 0) {
-    if (chars[last] == ch) {
-      return last;
+  const T* end = chars + last;
+  while (end != chars) {
+    if (*--end == ch) {
+      return end - chars;
     }
   }
   return -1;
@@ -216,10 +212,10 @@ int32_t String::LastIndexOf(int32_t ch) {
   if (count == 0) {
     return -1;
   }
-  if (IsCompressed()) {
-    return FindLastIndex(GetValueCompressed(), count, ch);
-  } else {
+  if (!IsCompressed()) {
     return FindLastIndex(GetValue(), count, ch);
+  } else {
+    return FindLastIndex(GetValueCompressed(), count, ch);
   }
 }
 
