@@ -135,34 +135,54 @@ ALWAYS_INLINE int32_t FindFirstIndex(const T* chars, intptr_t start, intptr_t co
   if (chars[start] == ch) {
     return start;
   }
-  if (start + 1 == count) {
+  if (static_cast<T>(ch) != ch) {
     return -1;
   }
-  if (chars[start + 1] == ch) {
-    return start + 1;
-  }
-#if defined(__AARCH64EL__) || defined(__SSE2__)
-  // Include both probes in the vector span to cover exact block lengths.
-  constexpr intptr_t kLanes = 16 / sizeof(T);
-  if (count - start >= kLanes) {
-    if (static_cast<T>(ch) != ch) {
+  if constexpr (sizeof(T) == 1) {
+    if (start + 1 == count) {
       return -1;
     }
+    if (chars[start + 1] == ch) {
+      return start + 1;
+    }
+  }
+#if defined(__AARCH64EL__) || defined(__SSE2__)
+  // Include the probes in the vector span to cover exact block lengths.
+  constexpr intptr_t kLanes = 16 / sizeof(T);
+  if (count - start >= kLanes) {
     const auto needle = SplatCharacter(static_cast<T>(ch));
     const intptr_t final = count - kLanes;
-    for (; start < final; start += kLanes) {
-      const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
-      if (mask != 0) {
-        return start + FirstMatchingLane<T>(mask);
+    if constexpr (sizeof(T) == 2) {
+      for (;;) {
+        const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
+        if (mask != 0) {
+          return start + FirstMatchingLane<T>(mask);
+        }
+        start += kLanes;
+        if (start > final) {
+          if (start == count) {
+            return -1;
+          }
+          // Overlap the preceding block to keep the load inside the string.
+          start = final;
+        }
       }
+    } else {
+      for (; start < final; start += kLanes) {
+        const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + start), needle);
+        if (mask != 0) {
+          return start + FirstMatchingLane<T>(mask);
+        }
+      }
+      // Overlap the preceding block to keep the final load inside the string.
+      const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + final), needle);
+      return mask != 0 ? final + FirstMatchingLane<T>(mask) : -1;
     }
-    // Overlap the preceding block to keep the final load inside the string.
-    const auto mask = CharacterMatchMask<T>(LoadCharacters(chars + final), needle);
-    return mask != 0 ? final + FirstMatchingLane<T>(mask) : -1;
   }
 #endif
-  for (start += 2; start < count; ++start) {
-    if (chars[start] == ch) {
+  start += sizeof(T) == 1 ? 2 : 1;
+  for (; start < count; ++start) {
+    if (chars[start] == static_cast<T>(ch)) {
       return start;
     }
   }
