@@ -1451,7 +1451,11 @@ class HLoopInformationOutwardIterator : public ValueObject {
 
 #define FOR_EACH_CONCRETE_INSTRUCTION_ARM(M)
 
+#ifdef ART_ENABLE_CODEGEN_arm64
+#define FOR_EACH_CONCRETE_INSTRUCTION_ARM64(M) M(Arm64ArraySearchChunk, Instruction)
+#else
 #define FOR_EACH_CONCRETE_INSTRUCTION_ARM64(M)
+#endif
 
 #ifdef ART_ENABLE_CODEGEN_arm64
 #define FOR_EACH_CONCRETE_INSTRUCTION_ARM64_NEON(M) M(VecCompare, VecBinaryOperation)
@@ -6323,6 +6327,38 @@ class HArrayGet final : public HExpression<2> {
   static_assert(kNumberOfArrayGetPackedBits <= HInstruction::kMaxNumberOfPackedBits,
                 "Too many packed fields.");
 };
+
+#ifdef ART_ENABLE_CODEGEN_arm64
+// Search one bounded chunk of a byte[] or char[]. A hit returns its index;
+// a miss returns the bitwise complement of the last index searched.
+// The caller guarantees 0 <= index < length == array.length.
+class HArm64ArraySearchChunk final : public HExpression<4> {
+ public:
+  HArm64ArraySearchChunk(HArrayGet* load,
+                        HInstruction* length,
+                        HInstruction* needle)
+      : HExpression(kArm64ArraySearchChunk,
+                    DataType::Type::kInt32,
+                    SideEffects::ArrayReadOfType(load->GetType()),
+                    load->GetDexPc()),
+        element_type_(load->GetType()) {
+    SetRawInputAt(0, load->GetArray());
+    SetRawInputAt(1, load->GetIndex());
+    SetRawInputAt(2, length);
+    SetRawInputAt(3, needle);
+  }
+
+  DataType::Type GetElementType() const { return element_type_; }
+
+  DECLARE_INSTRUCTION(Arm64ArraySearchChunk);
+
+ protected:
+  DEFAULT_COPY_CONSTRUCTOR(Arm64ArraySearchChunk);
+
+ private:
+  const DataType::Type element_type_;
+};
+#endif
 
 class HArraySet final : public HExpression<3> {
  public:

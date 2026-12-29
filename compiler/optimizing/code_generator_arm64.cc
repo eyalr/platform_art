@@ -2815,6 +2815,85 @@ void InstructionCodeGeneratorARM64::VisitMultiplyAccumulate(HMultiplyAccumulate*
   }
 }
 
+void LocationsBuilderARM64::VisitArm64ArraySearchChunk(HArm64ArraySearchChunk* instruction) {
+  LocationSummary* locations =
+      new (GetGraph()->GetAllocator()) LocationSummary(instruction, LocationSummary::kNoCall);
+  for (size_t i = 0; i < instruction->InputCount(); ++i) {
+    locations->SetInAt(i, Location::RequiresRegister());
+  }
+  locations->AddTemp(Location::RequiresFpuRegister());
+  locations->AddTemp(Location::RequiresFpuRegister());
+  locations->SetOut(Location::RequiresRegister(), Location::kOutputOverlap);
+}
+
+void InstructionCodeGeneratorARM64::VisitArm64ArraySearchChunk(
+    HArm64ArraySearchChunk* instruction) {
+  const bool is_byte = instruction->GetElementType() == DataType::Type::kInt8;
+  const uint32_t shift = is_byte ? 0 : 1;
+  const uint32_t lanes = 16u >> shift;
+  const uint32_t offset = mirror::Array::DataOffset(1u << shift).Uint32Value();
+  const Register obj = InputRegisterAt(instruction, 0).X();
+  const Register index = InputRegisterAt(instruction, 1).W();
+  const Register length = InputRegisterAt(instruction, 2).W();
+  const Register needle = InputRegisterAt(instruction, 3).W();
+  const Register out = OutputRegister(instruction).W();
+  const VRegister values = DRegisterFrom(instruction->GetLocations()->GetTemp(0));
+  const VRegister needles = DRegisterFrom(instruction->GetLocations()->GetTemp(1));
+  UseScratchRegisterScope temps(GetVIXLAssembler());
+  Register scratch = temps.AcquireX();
+  Label scalar, miss, done;
+
+  // Test the actual remaining length before issuing a full-width load.
+  __ Sub(scratch.W(), length, index);
+  __ Cmp(scratch.W(), lanes);
+  __ B(lt, &scalar);
+
+  // Java promotes array elements to int for the comparison. Reject values
+  // that only match after narrowing the search key to the lane width.
+  if (is_byte) {
+    __ Sxtb(scratch.W(), needle);
+  } else {
+    __ Uxth(scratch.W(), needle);
+  }
+  __ Cmp(scratch.W(), needle);
+  __ B(ne, &miss);
+
+  __ Add(scratch, obj, Operand(index, UXTW, shift));
+  __ Ldr(values.Q(), MemOperand(scratch, offset));
+  if (is_byte) {
+    __ Dup(needles.V16B(), needle);
+    __ Cmeq(values.V16B(), values.V16B(), needles.V16B());
+  } else {
+    __ Dup(needles.V8H(), needle);
+    __ Cmeq(values.V8H(), values.V8H(), needles.V8H());
+  }
+  // Narrow each pair of byte masks into a byte. The first set bit then
+  // identifies the first matching lane (four bits per byte / eight per char).
+  __ Shrn(values.V8B(), values.V8H(), 4);
+  __ Fmov(scratch, values.D());
+  __ Cbz(scratch, &miss);
+  __ Rbit(scratch, scratch);
+  __ Clz(scratch, scratch);
+  __ Add(out, index, Operand(scratch.W(), LSR, 2 + shift));
+  __ B(&done);
+
+  __ Bind(&miss);
+  __ Add(scratch.W(), index, lanes - 1);
+  __ Mvn(out, scratch.W());
+  __ B(&done);
+
+  __ Bind(&scalar);
+  __ Add(scratch, obj, Operand(index, UXTW, shift));
+  if (is_byte) {
+    __ Ldrsb(scratch.W(), MemOperand(scratch, offset));
+  } else {
+    __ Ldrh(scratch.W(), MemOperand(scratch, offset));
+  }
+  __ Cmp(scratch.W(), needle);
+  __ Csinv(out, index, index, eq);
+  __ Bind(&done);
+}
+
 void LocationsBuilderARM64::VisitArrayGet(HArrayGet* instruction) {
   bool object_array_get_with_read_barrier =
       (instruction->GetType() == DataType::Type::kReference) && codegen_->EmitReadBarrier();

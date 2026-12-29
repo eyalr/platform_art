@@ -261,6 +261,7 @@ class HLoopOptimization : public HOptimization {
 
   // Performs optimizations specific to inner loop with finite header logic (empty loop removal,
   // unrolling, vectorization). Returns true if anything changed.
+  bool TryVectorizeArraySearch(LoopNode* node);
   bool TryOptimizeInnerLoopFinite(LoopNode* node);
 
   // Performs optimizations specific to inner loop. Returns true if anything changed.

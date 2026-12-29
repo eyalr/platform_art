@@ -979,8 +979,170 @@ bool HLoopOptimization::TryVectorizedTraditional(LoopNode* node,
   return true;
 }
 
+bool HLoopOptimization::TryVectorizeArraySearch([[maybe_unused]] LoopNode* node) {
+#ifdef ART_ENABLE_CODEGEN_arm64
+  if (!kEnableVectorization || graph_->IsDebuggable() || graph_->IsCompilingOsr() ||
+      node->outer != nullptr ||
+      compiler_options_->GetInstructionSet() != InstructionSet::kArm64) {
+    return false;
+  }
+
+  // Match a zero-based forward search with two exits: the loop limit and a
+  // successful equality comparison that returns the index directly.
+  HLoopInformation* loop = node->loop_info;
+  HBasicBlock* header = loop->GetHeader();
+  if (loop->GetBlocks().NumSetBits() != 3u || loop->NumberOfBackEdges() != 1u ||
+      !loop->HasSuspendCheck() || header->GetPredecessors().size() != 2u ||
+      header->GetPredecessors()[0] != loop->GetPreHeader() ||
+      !header->GetLastInstruction()->IsIf()) {
+    return false;
+  }
+  HInstruction* index = header->GetFirstPhi();
+  if (index == nullptr || index != header->GetLastPhi() ||
+      index->GetType() != DataType::Type::kInt32 ||
+      !index->InputAt(0)->IsIntConstant() || index->InputAt(0)->AsIntConstant()->GetValue() != 0) {
+    return false;
+  }
+  HIf* limit_if = header->GetLastInstruction()->AsIf();
+  HInstruction* limit = limit_if->InputAt(0);
+  if (!limit->HasOnlyOneNonEnvironmentUse()) {
+    return false;
+  }
+  if (!limit->IsLessThan() && !limit->IsGreaterThanOrEqual() &&
+      !limit->IsGreaterThan() && !limit->IsLessThanOrEqual()) {
+    return false;
+  }
+  const bool index_on_left = limit->InputAt(0) == index;
+  if (!index_on_left && limit->InputAt(1) != index) {
+    return false;
+  }
+  if (index_on_left ? (!limit->IsLessThan() && !limit->IsGreaterThanOrEqual())
+                    : (!limit->IsGreaterThan() && !limit->IsLessThanOrEqual())) {
+    return false;
+  }
+  HInstruction* length = limit->InputAt(index_on_left ? 1 : 0);
+  if (!length->IsArrayLength() || length->AsArrayLength()->IsStringLength()) {
+    return false;
+  }
+  const bool continue_on_true = limit->IsLessThan() || limit->IsGreaterThan();
+  HBasicBlock* body = continue_on_true ? limit_if->IfTrueSuccessor()
+                                      : limit_if->IfFalseSuccessor();
+  HBasicBlock* miss = continue_on_true ? limit_if->IfFalseSuccessor()
+                                      : limit_if->IfTrueSuccessor();
+  HBasicBlock* latch = loop->GetBackEdges()[0];
+  if (loop->Contains(*miss) || !loop->Contains(*body) || body == latch || body == header ||
+      latch == header || body->GetPredecessors().size() != 1u ||
+      latch->GetPredecessors().size() != 1u || !body->GetPhis().IsEmpty() ||
+      !latch->GetPhis().IsEmpty() || !body->GetLastInstruction()->IsIf() ||
+      !latch->GetLastInstruction()->IsGoto() || latch->GetSingleSuccessor() != header) {
+    return false;
+  }
+
+  HInstruction* increment = index->InputAt(1);
+  if (!increment->IsAdd() || increment->GetBlock() != latch ||
+      increment->GetNext() != latch->GetLastInstruction() ||
+      increment != latch->GetFirstInstruction() || !increment->HasOnlyOneNonEnvironmentUse()) {
+    return false;
+  }
+  HInstruction* step = increment->InputAt(increment->InputAt(0) == index ? 1 : 0);
+  if ((increment->InputAt(0) != index && increment->InputAt(1) != index) ||
+      !step->IsIntConstant() || step->AsIntConstant()->GetValue() != 1) {
+    return false;
+  }
+
+  HIf* match_if = body->GetLastInstruction()->AsIf();
+  HInstruction* match = match_if->InputAt(0);
+  if ((!match->IsEqual() && !match->IsNotEqual()) ||
+      match->GetBlock() != body || !match->HasOnlyOneNonEnvironmentUse()) {
+    return false;
+  }
+  HBasicBlock* hit = match->IsEqual() ? match_if->IfTrueSuccessor() : match_if->IfFalseSuccessor();
+  HBasicBlock* next = match->IsEqual() ? match_if->IfFalseSuccessor() : match_if->IfTrueSuccessor();
+  HInstruction* hit_return = hit->GetLastInstruction();
+  if (next != latch || loop->Contains(*hit) || hit->GetPredecessors().size() != 1u ||
+      !hit->GetPhis().IsEmpty() || hit_return != hit->GetFirstInstruction() ||
+      !hit_return->IsReturn() || hit_return->InputAt(0) != index) {
+    return false;
+  }
+  HArrayGet* load = match->InputAt(0)->AsArrayGetOrNull();
+  HInstruction* needle = match->InputAt(1);
+  if (load == nullptr) {
+    load = match->InputAt(1)->AsArrayGetOrNull();
+    needle = match->InputAt(0);
+  }
+  if (load == nullptr || load->GetBlock() != body || !load->HasOnlyOneNonEnvironmentUse() ||
+      load->IsStringCharAt() || load->GetArray() != length->InputAt(0) ||
+      (load->GetType() != DataType::Type::kInt8 && load->GetType() != DataType::Type::kUint16) ||
+      DataType::Kind(needle->GetType()) != DataType::Type::kInt32 ||
+      loop->Contains(*needle->GetBlock())) {
+    return false;
+  }
+
+  // Preserve a remaining scalar bounds check, if BCE did not remove it. The
+  // header test and a unit induction starting at zero justify widening the read.
+  HInstruction* checked_index = load->GetIndex();
+  if (checked_index != index &&
+      (!checked_index->IsBoundsCheck() || checked_index->GetBlock() != body ||
+       checked_index->InputAt(0) != index || checked_index->InputAt(1) != length)) {
+    return false;
+  }
+  for (const HUseListNode<HInstruction*>& use : index->GetUses()) {
+    HInstruction* user = use.GetUser();
+    if (user != limit && user != checked_index && user != load &&
+        user != increment && user != hit_return) {
+      return false;
+    }
+  }
+  HInstruction* array = load->GetArray();
+  if (loop->Contains(*array->GetBlock()) &&
+      (!array->IsNullCheck() || loop->Contains(*array->InputAt(0)->GetBlock()))) {
+    return false;
+  }
+  // Do not skip any per-iteration work, exceptions, or other observable effects.
+  for (HInstructionIterator it(header->GetInstructions()); !it.Done(); it.Advance()) {
+    HInstruction* instruction = it.Current();
+    if (instruction != limit && instruction != limit_if && instruction != loop->GetSuspendCheck() &&
+        instruction != length && instruction != array) {
+      return false;
+    }
+  }
+  for (HInstructionIterator it(body->GetInstructions()); !it.Done(); it.Advance()) {
+    HInstruction* instruction = it.Current();
+    if (instruction != checked_index && instruction != load &&
+        instruction != match && instruction != match_if) {
+      return false;
+    }
+  }
+
+  // Keep the original CFG, null check, and backedge suspend check. The packed
+  // match mask selects a hit, or the miss value advances to the next chunk.
+  HInstruction* chunk = new (global_allocator_) HArm64ArraySearchChunk(load, length, needle);
+  body->InsertInstructionBefore(chunk, load);
+  HIntConstant* zero = graph_->GetIntConstant(0);
+  HInstruction* condition = match->IsEqual()
+      ? static_cast<HInstruction*>(new (global_allocator_) HGreaterThanOrEqual(chunk, zero))
+      : static_cast<HInstruction*>(new (global_allocator_) HLessThan(chunk, zero));
+  body->InsertInstructionBefore(condition, match);
+  match_if->ReplaceInput(condition, 0);
+  body->RemoveInstruction(match);
+  body->RemoveInstruction(load);
+  hit_return->ReplaceInput(chunk, 0);
+
+  HInstruction* next_index = new (global_allocator_) HNeg(DataType::Type::kInt32, chunk);
+  latch->InsertInstructionBefore(next_index, increment);
+  index->ReplaceInput(next_index, 1);
+  latch->RemoveInstruction(increment);
+  induction_range_.ReVisit(loop);
+  MaybeRecordStat(stats_, MethodCompilationStat::kLoopVectorized);
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool HLoopOptimization::OptimizeInnerLoop(LoopNode* node) {
-  return TryOptimizeInnerLoopFinite(node) || TryLoopScalarOpts(node);
+  return TryVectorizeArraySearch(node) || TryOptimizeInnerLoopFinite(node) ||
+         TryLoopScalarOpts(node);
 }
 
 //

@@ -166,6 +166,12 @@ void SchedulingLatencyVisitorARM64::VisitMultiplyAccumulate([[maybe_unused]] HMu
   last_visited_latency_ = kArm64MulIntegerLatency;
 }
 
+void SchedulingLatencyVisitorARM64::VisitArm64ArraySearchChunk(
+    [[maybe_unused]] HArm64ArraySearchChunk* instruction) {
+  last_visited_internal_latency_ = kArm64SIMDMemoryLoadLatency + 3 * kArm64SIMDIntegerOpLatency;
+  last_visited_latency_ = 3 * kArm64IntegerOpLatency;
+}
+
 void SchedulingLatencyVisitorARM64::VisitArrayGet(HArrayGet* instruction) {
   if (!instruction->GetArray()->IsIntermediateAddress()) {
     // Take the intermediate address computation into account.
