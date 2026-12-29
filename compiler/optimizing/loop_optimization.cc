@@ -1923,7 +1923,17 @@ bool HLoopOptimization::VectorizeUse(LoopNode* node,
     }
   } else if (instruction->IsAdd() || instruction->IsSub() ||
              instruction->IsMul() || instruction->IsDiv() ||
+             instruction->IsMin() || instruction->IsMax() ||
              instruction->IsAnd() || instruction->IsOr()  || instruction->IsXor()) {
+    // Only enable signed 32-bit min/max with the Advanced SIMD backend.
+    // In particular, narrowing before the comparison can change its result.
+    if ((instruction->IsMin() || instruction->IsMax()) &&
+        (compiler_options_->GetInstructionSet() != InstructionSet::kArm64 ||
+         IsInPredicatedVectorizationMode() ||
+         type != DataType::Type::kInt32 ||
+         instruction->GetType() != type)) {
+      return false;
+    }
     // Deal with vector restrictions.
     if ((instruction->IsMul() && HasVectorRestrictions(restrictions, kNoMul)) ||
         (instruction->IsDiv() && HasVectorRestrictions(restrictions, kNoDiv))) {
@@ -2439,6 +2449,14 @@ HInstruction* HLoopOptimization::GenerateVecOp(HInstruction* org,
       GENERATE_VEC(
         new (global_allocator_) HVecDiv(global_allocator_, opa, opb, type, vector_length_, dex_pc),
         new (global_allocator_) HDiv(org_type, opa, opb, dex_pc));
+    case HInstruction::kMin:
+      GENERATE_VEC(
+        new (global_allocator_) HVecMin(global_allocator_, opa, opb, type, vector_length_, dex_pc),
+        new (global_allocator_) HMin(org_type, opa, opb, dex_pc));
+    case HInstruction::kMax:
+      GENERATE_VEC(
+        new (global_allocator_) HVecMax(global_allocator_, opa, opb, type, vector_length_, dex_pc),
+        new (global_allocator_) HMax(org_type, opa, opb, dex_pc));
     case HInstruction::kAnd:
       GENERATE_VEC(
         new (global_allocator_) HVecAnd(global_allocator_, opa, opb, type, vector_length_, dex_pc),

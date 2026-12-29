@@ -1,0 +1,2 @@
+Checks Arm64 Advanced SIMD vectorization of signed int clamp loops and verifies that
+a narrowing conversion does not change the lane width of an int comparison.

@@ -108,7 +108,30 @@ inline int32_t String::GetModifiedUtf8Length() {
 template<typename MemoryType>
 inline bool String::AllASCII(const MemoryType* chars, const int length) {
   static_assert(std::is_unsigned<MemoryType>::value, "Expecting unsigned MemoryType");
-  for (int i = 0; i < length; ++i) {
+  int i = 0;
+#if defined(__clang__) && (defined(__aarch64__) || defined(__SSE2__))
+  if constexpr (sizeof(MemoryType) == sizeof(uint16_t)) {
+    if (length <= 0 || !IsASCII(chars[0])) {
+      return length <= 0;
+    }
+    using Block = uint16_t __attribute__((vector_size(16)));
+    constexpr int kCount = sizeof(Block) / sizeof(uint16_t);
+    // The first code unit was checked above. Include it in the first block
+    // so that multiples of kCount do not require a scalar tail.
+    for (; length - i >= kCount; i += kCount) {
+      Block block;
+      __builtin_memcpy(&block, chars + i, sizeof(block));
+      // Zero is not compressible in ART. Unsigned subtraction maps it to 0xffff.
+      if (__builtin_reduce_or((block - 1) >= 0x7f)) {
+        return false;
+      }
+    }
+    if (i == 0) {
+      i = 1;
+    }
+  }
+#endif
+  for (; i < length; ++i) {
     if (!IsASCII(chars[i])) {
       return false;
     }
